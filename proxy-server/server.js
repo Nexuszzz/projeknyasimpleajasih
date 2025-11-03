@@ -3,13 +3,13 @@ import { WebSocketServer } from 'ws'
 import mqtt from 'mqtt'
 import cors from 'cors'
 import { config } from 'dotenv'
+import multer from 'multer'
+import path from 'path'
 import { fileURLToPath } from 'url'
-import { dirname, join } from 'path'
-import { readdir, readFile, stat } from 'fs/promises'
-import { existsSync } from 'fs'
+import fs from 'fs'
 
 const __filename = fileURLToPath(import.meta.url)
-const __dirname = dirname(__filename)
+const __dirname = path.dirname(__filename)
 
 // Load environment variables
 config()
@@ -25,15 +25,49 @@ const TOPIC_STATUS = process.env.TOPIC_STATUS || 'lab/zaks/status'
 const TOPIC_ALERT = process.env.TOPIC_ALERT || 'lab/zaks/alert'
 const TOPIC_ALL = 'lab/zaks/#'
 
-// Path to zakaiot project (fire detection images and logs)
-const ZAKAIOT_PATH = 'D:\\zakaiot'
-const DETECTIONS_PATH = join(ZAKAIOT_PATH, 'detections')
-const LOGS_PATH = join(ZAKAIOT_PATH, 'logs')
-
 // Create Express app
 const app = express()
 app.use(cors())
 app.use(express.json())
+
+// Create uploads directory for fire detection snapshots
+const uploadsDir = path.join(__dirname, 'uploads', 'fire-detections')
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir, { recursive: true })
+  console.log(`📁 Created uploads directory: ${uploadsDir}`)
+}
+
+// Serve static files from uploads
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')))
+
+// Configure multer for file uploads
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, uploadsDir)
+  },
+  filename: (req, file, cb) => {
+    const timestamp = Date.now()
+    const ext = path.extname(file.originalname)
+    cb(null, `fire_${timestamp}${ext}`)
+  }
+})
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB max
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png']
+    if (allowedTypes.includes(file.mimetype)) {
+      cb(null, true)
+    } else {
+      cb(new Error('Invalid file type. Only JPEG and PNG allowed.'))
+    }
+  }
+})
+
+// In-memory storage for fire detection logs (max 100 recent detections)
+const fireDetectionLogs = []
+const MAX_FIRE_LOGS = 100
 
 // Health check endpoint
 app.get('/health', (req, res) => {
@@ -41,184 +75,242 @@ app.get('/health', (req, res) => {
     status: 'ok',
     mqtt: mqttClient?.connected ? 'connected' : 'disconnected',
     clients: wsClients.size,
+    fireDetections: fireDetectionLogs.length,
   })
 })
 
-// ========== Fire Detection API Endpoints ==========
-
-// Get fire detection images
-app.get('/api/fire-detections', async (req, res) => {
+// Fire Detection API - POST new detection with snapshot
+app.post('/api/fire-detection', upload.single('snapshot'), (req, res) => {
   try {
-    if (!existsSync(DETECTIONS_PATH)) {
-      return res.json({ detections: [], total: 0 })
+    const {
+      confidence,
+      bbox,
+      geminiScore,
+      geminiReason,
+      geminiVerified,
+      cameraIp,
+      cameraId,
+      yoloModel,
+    } = req.body
+
+    // Validate required fields
+    if (!confidence || !bbox || !cameraIp) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing required fields: confidence, bbox, cameraIp'
+      })
     }
 
-    const limit = parseInt(req.query.limit) || 50
-    const offset = parseInt(req.query.offset) || 0
+    // Parse bbox (should be JSON string "[x1, y1, x2, y2]")
+    let parsedBbox
+    try {
+      parsedBbox = typeof bbox === 'string' ? JSON.parse(bbox) : bbox
+    } catch (e) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid bbox format. Expected array [x1, y1, x2, y2]'
+      })
+    }
 
-    // Read all files from detections directory
-    const files = await readdir(DETECTIONS_PATH)
-    
-    // Filter only fire detection images (fire_*.jpg)
-    const fireImages = files.filter(f => f.startsWith('fire_') && f.endsWith('.jpg'))
-    
-    // Get file stats and sort by modification time (newest first)
-    const filesWithStats = await Promise.all(
-      fireImages.map(async (filename) => {
-        const filePath = join(DETECTIONS_PATH, filename)
-        const stats = await stat(filePath)
-        
-        // Extract timestamp from filename: fire_20251027_080427.jpg
-        const parts = filename.replace('.jpg', '').split('_')
-        let timestamp = null
-        if (parts.length >= 3) {
-          const datePart = parts[parts.length - 2]
-          const timePart = parts[parts.length - 1]
-          if (datePart.length === 8 && timePart.length === 6) {
-            timestamp = `${datePart.slice(0,4)}-${datePart.slice(4,6)}-${datePart.slice(6,8)} ${timePart.slice(0,2)}:${timePart.slice(2,4)}:${timePart.slice(4,6)}`
+    // Create detection log entry
+    const detectionLog = {
+      id: `fire_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      timestamp: new Date().toISOString(),
+      confidence: parseFloat(confidence),
+      bbox: {
+        x1: parsedBbox[0],
+        y1: parsedBbox[1],
+        x2: parsedBbox[2],
+        y2: parsedBbox[3],
+        width: parsedBbox[2] - parsedBbox[0],
+        height: parsedBbox[3] - parsedBbox[1],
+      },
+      geminiScore: geminiScore ? parseFloat(geminiScore) : null,
+      geminiReason: geminiReason || null,
+      geminiVerified: geminiVerified === 'true' || geminiVerified === true,
+      snapshotUrl: req.file ? `/uploads/fire-detections/${req.file.filename}` : null,
+      cameraId: cameraId || 'esp32cam_unknown',
+      cameraIp: cameraIp,
+      yoloModel: yoloModel || 'yolov8n',
+      status: 'active',
+    }
+
+    // Add to logs (sliding window)
+    fireDetectionLogs.unshift(detectionLog)
+    if (fireDetectionLogs.length > MAX_FIRE_LOGS) {
+      // Remove oldest detection and its snapshot file
+      const removed = fireDetectionLogs.pop()
+      if (removed.snapshotUrl) {
+        const filePath = path.join(__dirname, removed.snapshotUrl)
+        fs.unlink(filePath, (err) => {
+          if (err) console.error(`Failed to delete old snapshot: ${filePath}`)
+        })
+      }
+    }
+
+    console.log(`🔥 Fire detection logged: ${detectionLog.id}`)
+    console.log(`   Confidence: ${detectionLog.confidence}`)
+    console.log(`   Gemini: ${detectionLog.geminiVerified ? detectionLog.geminiScore : 'N/A'}`)
+    console.log(`   Snapshot: ${detectionLog.snapshotUrl || 'N/A'}`)
+    console.log(`   Camera: ${detectionLog.cameraIp}`)
+
+    // Broadcast to WebSocket clients
+    const wsMessage = {
+      type: 'fire-detection',
+      data: detectionLog,
+      timestamp: new Date().toISOString(),
+    }
+
+    wsClients.forEach((client) => {
+      if (client.readyState === 1) {
+        client.send(JSON.stringify(wsMessage))
+      }
+    })
+
+    // Publish to MQTT for WhatsApp notification
+    if (mqttClient?.connected) {
+      const mqttPayload = {
+        type: 'fire_detection_photo',
+        detection: {
+          id: detectionLog.id,
+          timestamp: detectionLog.timestamp,
+          confidence: detectionLog.confidence,
+          bbox: detectionLog.bbox,
+          geminiScore: detectionLog.geminiScore,
+          geminiReason: detectionLog.geminiReason,
+          geminiVerified: detectionLog.geminiVerified,
+          cameraId: detectionLog.cameraId,
+          cameraIp: detectionLog.cameraIp,
+          yoloModel: detectionLog.yoloModel,
+          status: detectionLog.status,
+        },
+        snapshot: {
+          url: detectionLog.snapshotUrl,
+          // Full path for WhatsApp server to read
+          fullPath: req.file ? path.join(uploadsDir, req.file.filename) : null,
+          filename: req.file ? req.file.filename : null,
+        }
+      }
+
+      mqttClient.publish(
+        'lab/zaks/fire_photo',
+        JSON.stringify(mqttPayload),
+        { qos: 1, retain: false },
+        (err) => {
+          if (err) {
+            console.error('❌ Failed to publish fire photo to MQTT:', err)
+          } else {
+            console.log('✅ Fire photo published to MQTT topic: lab/zaks/fire_photo')
           }
         }
-        
-        return {
-          filename,
-          path: `/api/fire-detections/${filename}`,
-          size: stats.size,
-          timestamp: timestamp || stats.mtime.toISOString(),
-          mtime: stats.mtimeMs
-        }
-      })
-    )
-    
-    // Sort by modification time (newest first)
-    filesWithStats.sort((a, b) => b.mtime - a.mtime)
-    
-    // Paginate
-    const total = filesWithStats.length
-    const paginated = filesWithStats.slice(offset, offset + limit)
-    
+      )
+    }
+
     res.json({
-      detections: paginated,
-      total,
-      offset,
-      limit
+      success: true,
+      detection: detectionLog,
+      message: 'Fire detection logged successfully'
     })
   } catch (error) {
-    console.error('Error reading fire detections:', error)
-    res.status(500).json({ error: 'Failed to read fire detections' })
+    console.error('❌ Error processing fire detection:', error)
+    res.status(500).json({
+      success: false,
+      error: error.message
+    })
   }
 })
 
-// Serve individual fire detection image
-app.get('/api/fire-detections/:filename', async (req, res) => {
-  try {
-    const filename = req.params.filename
-    const filePath = join(DETECTIONS_PATH, filename)
-    
-    if (!existsSync(filePath)) {
-      return res.status(404).json({ error: 'Image not found' })
-    }
-    
-    res.sendFile(filePath)
-  } catch (error) {
-    console.error('Error serving fire detection image:', error)
-    res.status(500).json({ error: 'Failed to serve image' })
+// Get all fire detection logs
+app.get('/api/fire-detections', (req, res) => {
+  const limit = parseInt(req.query.limit) || 50
+  const status = req.query.status // 'active', 'resolved', 'false_positive'
+  
+  let logs = fireDetectionLogs
+  
+  if (status) {
+    logs = logs.filter(log => log.status === status)
   }
+  
+  res.json({
+    success: true,
+    count: logs.length,
+    detections: logs.slice(0, limit)
+  })
 })
 
-// Get fire detection statistics
-app.get('/api/fire-stats', async (req, res) => {
-  try {
-    if (!existsSync(DETECTIONS_PATH)) {
-      return res.json({
-        total_detections: 0,
-        recent_detections_24h: 0,
-        detections_by_date: {}
-      })
-    }
+// Update detection status
+app.patch('/api/fire-detection/:id', (req, res) => {
+  const { id } = req.params
+  const { status } = req.body
 
-    const files = await readdir(DETECTIONS_PATH)
-    const fireImages = files.filter(f => f.startsWith('fire_') && f.endsWith('.jpg'))
-    
-    // Count detections by date
-    const detectionsByDate = {}
-    let recent24h = 0
-    const now = Date.now()
-    const yesterday = now - (24 * 60 * 60 * 1000)
-    
-    for (const filename of fireImages) {
-      const filePath = join(DETECTIONS_PATH, filename)
-      const stats = await stat(filePath)
-      
-      // Check if file is from last 24 hours
-      if (stats.mtimeMs > yesterday) {
-        recent24h++
-      }
-      
-      // Extract date from filename
-      const parts = filename.split('_')
-      if (parts.length >= 2) {
-        const datePart = parts[1]
-        if (datePart.length === 8) {
-          const date = `${datePart.slice(0,4)}-${datePart.slice(4,6)}-${datePart.slice(6,8)}`
-          detectionsByDate[date] = (detectionsByDate[date] || 0) + 1
-        }
-      }
-    }
-    
-    res.json({
-      total_detections: fireImages.length,
-      recent_detections_24h: recent24h,
-      detections_by_date: detectionsByDate
+  if (!['active', 'resolved', 'false_positive'].includes(status)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Invalid status. Must be: active, resolved, or false_positive'
     })
-  } catch (error) {
-    console.error('Error getting fire stats:', error)
-    res.status(500).json({ error: 'Failed to get fire stats' })
   }
+
+  const detection = fireDetectionLogs.find(log => log.id === id)
+  
+  if (!detection) {
+    return res.status(404).json({
+      success: false,
+      error: 'Detection not found'
+    })
+  }
+
+  detection.status = status
+  detection.updatedAt = new Date().toISOString()
+
+  console.log(`✅ Updated detection ${id} status to: ${status}`)
+
+  // Broadcast update
+  const wsMessage = {
+    type: 'fire-detection-update',
+    data: detection,
+    timestamp: new Date().toISOString(),
+  }
+
+  wsClients.forEach((client) => {
+    if (client.readyState === 1) {
+      client.send(JSON.stringify(wsMessage))
+    }
+  })
+
+  res.json({
+    success: true,
+    detection
+  })
 })
 
-// Get fire detection logs
-app.get('/api/fire-logs', async (req, res) => {
-  try {
-    if (!existsSync(LOGS_PATH)) {
-      return res.json({ logs: [], total: 0 })
-    }
-
-    const files = await readdir(LOGS_PATH)
-    const logFiles = files.filter(f => f.endsWith('.log'))
-    
-    if (logFiles.length === 0) {
-      return res.json({ logs: [], total: 0 })
-    }
-    
-    // Get the most recent log file
-    const filesWithStats = await Promise.all(
-      logFiles.map(async (filename) => {
-        const filePath = join(LOGS_PATH, filename)
-        const stats = await stat(filePath)
-        return { filename, filePath, mtime: stats.mtimeMs }
-      })
-    )
-    
-    filesWithStats.sort((a, b) => b.mtime - a.mtime)
-    const latestLog = filesWithStats[0]
-    
-    // Read log file
-    const limit = parseInt(req.query.limit) || 100
-    const content = await readFile(latestLog.filePath, 'utf-8')
-    const lines = content.split('\n')
-    
-    // Get last N lines
-    const recentLines = lines.slice(-limit)
-    
-    res.json({
-      logs: recentLines,
-      total: lines.length,
-      log_file: latestLog.filename
+// Delete detection
+app.delete('/api/fire-detection/:id', (req, res) => {
+  const { id } = req.params
+  const index = fireDetectionLogs.findIndex(log => log.id === id)
+  
+  if (index === -1) {
+    return res.status(404).json({
+      success: false,
+      error: 'Detection not found'
     })
-  } catch (error) {
-    console.error('Error reading fire logs:', error)
-    res.status(500).json({ error: 'Failed to read fire logs' })
   }
+
+  const [removed] = fireDetectionLogs.splice(index, 1)
+  
+  // Delete snapshot file
+  if (removed.snapshotUrl) {
+    const filePath = path.join(__dirname, removed.snapshotUrl)
+    fs.unlink(filePath, (err) => {
+      if (err) console.error(`Failed to delete snapshot: ${filePath}`)
+    })
+  }
+
+  console.log(`🗑️  Deleted detection: ${id}`)
+
+  res.json({
+    success: true,
+    message: 'Detection deleted successfully'
+  })
 })
 
 // Create HTTP server

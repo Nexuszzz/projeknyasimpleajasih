@@ -9,8 +9,6 @@ import {
   Bell, 
   BellOff,
   RefreshCw,
-  Eye,
-  EyeOff,
   Volume2,
   VolumeX
 } from 'lucide-react'
@@ -20,9 +18,6 @@ interface SettingsConfig {
   autoRefreshInterval: number // seconds
   enableNotifications: boolean
   enableSound: boolean
-  showFireGallery: boolean
-  galleryRefreshInterval: number // seconds
-  maxGalleryImages: number
   enableAnimations: boolean
   compactMode: boolean
 }
@@ -32,9 +27,6 @@ const DEFAULT_SETTINGS: SettingsConfig = {
   autoRefreshInterval: 30,
   enableNotifications: true,
   enableSound: true,
-  showFireGallery: true,
-  galleryRefreshInterval: 30,
-  maxGalleryImages: 20,
   enableAnimations: true,
   compactMode: false
 }
@@ -339,86 +331,6 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                 <span>60s</span>
                 <span>120s</span>
               </div>
-            </div>
-
-            {/* Gallery Refresh Interval */}
-            <div className="mt-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                  Fire Gallery Refresh
-                </label>
-                <span className="text-sm font-semibold text-blue-600">
-                  {settings.galleryRefreshInterval}s
-                </span>
-              </div>
-              <input
-                type="range"
-                min="10"
-                max="300"
-                step="10"
-                value={settings.galleryRefreshInterval}
-                onChange={(e) => handleChange('galleryRefreshInterval', parseInt(e.target.value))}
-                className="w-full h-2 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-600"
-              />
-            </div>
-          </section>
-
-          {/* Fire Gallery Section */}
-          <section className="pt-6 border-t border-gray-200 dark:border-gray-700">
-            <h3 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">
-              Fire Detection Gallery
-            </h3>
-
-            {/* Show Gallery */}
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                {settings.showFireGallery ? (
-                  <Eye className="w-5 h-5 text-blue-600" />
-                ) : (
-                  <EyeOff className="w-5 h-5 text-gray-400" />
-                )}
-                <div>
-                  <label className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                    Show Fire Gallery
-                  </label>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    Display ESP32-CAM detections
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => handleChange('showFireGallery', !settings.showFireGallery)}
-                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                  settings.showFireGallery ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-600'
-                }`}
-              >
-                <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                    settings.showFireGallery ? 'translate-x-6' : 'translate-x-1'
-                  }`}
-                />
-              </button>
-            </div>
-
-            {/* Max Gallery Images */}
-            <div className="mt-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                  Max Images to Display
-                </label>
-                <span className="text-sm font-semibold text-blue-600">
-                  {settings.maxGalleryImages}
-                </span>
-              </div>
-              <input
-                type="range"
-                min="5"
-                max="50"
-                step="5"
-                value={settings.maxGalleryImages}
-                onChange={(e) => handleChange('maxGalleryImages', parseInt(e.target.value))}
-                className="w-full h-2 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-600"
-              />
             </div>
           </section>
         </div>

@@ -50,3 +50,43 @@ export interface AppPreferences {
   muteAlarms: boolean
   muteUntil?: number
 }
+
+// Fire Detection Types
+export interface BoundingBox {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+  width?: number
+  height?: number
+}
+
+export interface FireDetectionData {
+  id: string
+  timestamp: Date
+  confidence: number
+  bbox: BoundingBox
+  geminiScore?: number
+  geminiReason?: string
+  geminiVerified: boolean
+  snapshotUrl?: string
+  cameraId: string
+  cameraIp: string
+  yoloModel: string
+  status: 'active' | 'resolved' | 'false_positive'
+}
+
+export interface FireDetectionAlert {
+  id: string
+  src: 'yolo_gemini' | 'yolo_only' | 'manual'
+  alert: 'flame_detected'
+  conf: number
+  gemini_score?: number
+  gemini_reason?: string
+  gemini_verified?: boolean
+  bbox: number[] // [x1, y1, x2, y2]
+  buzzer_duration?: number
+  led_blink?: number
+  ts: number
+  camera_ip?: string
+}

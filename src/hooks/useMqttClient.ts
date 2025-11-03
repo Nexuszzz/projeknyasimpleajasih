@@ -4,7 +4,7 @@ import { parseTelemetryPayload } from '../utils/validation'
 import type { MqttConfig } from '../types/telemetry'
 
 const MQTT_CONFIG: MqttConfig = {
-  url: import.meta.env.VITE_MQTT_URL || 'ws://localhost:8081/ws',
+  url: import.meta.env.VITE_MQTT_URL || 'ws://localhost:8080/ws',
   username: import.meta.env.VITE_MQTT_USERNAME || '',
   password: import.meta.env.VITE_MQTT_PASSWORD || '',
   topicPub: import.meta.env.VITE_TOPIC_LOG || 'lab/zaks/log',
@@ -19,6 +19,7 @@ export function useMqttClient() {
   
   const {
     addTelemetryData,
+    addFireDetection,
     setConnectionStatus,
     setClientId,
     setError,
@@ -52,6 +53,50 @@ export function useMqttClient() {
       // Handle connection confirmation
       if (data.type === 'connected') {
         console.log('✅ Proxy connection confirmed:', data.message)
+        return
+      }
+      
+      // Handle fire detection from proxy server
+      if (data.type === 'fire-detection') {
+        console.log('🔥 Fire detection received from Python:', data.data)
+        
+        // Convert timestamp string to Date
+        const detection = {
+          ...data.data,
+          timestamp: new Date(data.data.timestamp)
+        }
+        
+        addFireDetection(detection)
+        
+        // Show alert notification
+        setFireAlert({
+          message: `Fire detected! Confidence: ${(detection.confidence * 100).toFixed(0)}%`,
+          type: 'fire',
+          timestamp: new Date(),
+        })
+        
+        // Clear alert after 3 seconds
+        setTimeout(() => {
+          setFireAlert(null)
+        }, 3000)
+        
+        // Browser notification
+        if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification('🔥 FIRE DETECTED!', {
+            body: `ESP32-CAM detected fire with ${(detection.confidence * 100).toFixed(0)}% confidence`,
+            icon: '/fire-icon.svg',
+            tag: 'fire-detection',
+            requireInteraction: true,
+          })
+        }
+        
+        return
+      }
+      
+      // Handle fire detection update
+      if (data.type === 'fire-detection-update') {
+        console.log('🔄 Fire detection updated:', data.data)
+        // The FireDetectionGallery component polls for updates, so no action needed here
         return
       }
       
@@ -101,6 +146,8 @@ export function useMqttClient() {
         
         // Handle telemetry/log messages (lab/zaks/log)
         if (topic.includes('/log') || topic.includes('/telemetry')) {
+          console.log('📊 Telemetry data received:', payloadString.substring(0, 100))
+          
           // Parse and validate payload
           const result = parseTelemetryPayload(payloadString)
           
@@ -111,6 +158,8 @@ export function useMqttClient() {
 
           if (!result.data) return
 
+          console.log('✅ Parsed telemetry:', result.data)
+
           // Create telemetry data entry
           const telemetryData = {
             ...result.data,
@@ -120,6 +169,7 @@ export function useMqttClient() {
 
           // Add to store
           addTelemetryData(telemetryData)
+          console.log('💾 Telemetry data added to store')
 
           // Show alarm notification for high gas
           if (result.data.alarm) {
@@ -151,6 +201,7 @@ export function useMqttClient() {
       
       ws.onopen = () => {
         console.log('✅ WebSocket connected to proxy')
+        console.log('📍 Connected to:', MQTT_CONFIG.url)
         setConnectionStatus('connected')
         const clientId = `dashboard-${Math.random().toString(16).slice(2, 10)}`
         setClientId(clientId)
@@ -262,7 +313,7 @@ export function useMqttClient() {
   }, [disconnect])
 
   return {
-    isConnected: wsRef.current?.readyState === WebSocket.OPEN || false,
+    isConnected: useTelemetryStore.getState().connectionStatus === 'connected',
     connect,
     disconnect,
     publish,

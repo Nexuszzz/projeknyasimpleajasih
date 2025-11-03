@@ -5,7 +5,7 @@ echo ========================================
 echo.
 echo Make sure proxy server is running first!
 echo Dashboard will be available at:
-echo http://localhost:3000
+echo http://localhost:5173
 echo.
 echo Press Ctrl+C to stop
 echo ========================================

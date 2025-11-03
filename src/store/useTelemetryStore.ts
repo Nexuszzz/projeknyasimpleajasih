@@ -1,8 +1,9 @@
 import { create } from 'zustand'
-import type { TelemetryData, ConnectionStatus, AppPreferences, TimeRange } from '../types/telemetry'
+import type { TelemetryData, ConnectionStatus, AppPreferences, TimeRange, FireDetectionData } from '../types/telemetry'
 import { loadPreferences, savePreferences } from '../utils/storage'
 
 const MAX_DATA_POINTS = Number(import.meta.env.VITE_MAX_DATA_POINTS) || 10000
+const MAX_FIRE_DETECTIONS = 100
 
 interface FireAlert {
   message: string
@@ -14,6 +15,9 @@ interface TelemetryStore {
   // Data
   data: TelemetryData[]
   lastUpdate: Date | null
+  
+  // Fire Detections
+  fireDetections: FireDetectionData[]
   
   // Connection
   connectionStatus: ConnectionStatus
@@ -32,6 +36,9 @@ interface TelemetryStore {
   // Actions
   addTelemetryData: (data: TelemetryData) => void
   clearData: () => void
+  addFireDetection: (detection: FireDetectionData) => void
+  updateFireDetection: (id: string, updates: Partial<FireDetectionData>) => void
+  removeFireDetection: (id: string) => void
   setConnectionStatus: (status: ConnectionStatus) => void
   setClientId: (id: string) => void
   setError: (message: string | null) => void
@@ -55,6 +62,7 @@ export const useTelemetryStore = create<TelemetryStore>((set, get) => {
     // Initial state
     data: [],
     lastUpdate: null,
+    fireDetections: [],
     connectionStatus: 'disconnected',
     clientId: null,
     errorMessage: null,
@@ -81,6 +89,32 @@ export const useTelemetryStore = create<TelemetryStore>((set, get) => {
 
     clearData: () => {
       set({ data: [], lastUpdate: null })
+    },
+
+    // Fire detection actions
+    addFireDetection: (detection) => {
+      set((state) => {
+        const updated = [detection, ...state.fireDetections]
+        // Keep only last MAX_FIRE_DETECTIONS
+        const trimmed = updated.length > MAX_FIRE_DETECTIONS
+          ? updated.slice(0, MAX_FIRE_DETECTIONS)
+          : updated
+        return { fireDetections: trimmed }
+      })
+    },
+
+    updateFireDetection: (id, updates) => {
+      set((state) => ({
+        fireDetections: state.fireDetections.map(det =>
+          det.id === id ? { ...det, ...updates } : det
+        )
+      }))
+    },
+
+    removeFireDetection: (id) => {
+      set((state) => ({
+        fireDetections: state.fireDetections.filter(det => det.id !== id)
+      }))
     },
 
     setConnectionStatus: (status) => {

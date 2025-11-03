@@ -4,8 +4,9 @@ import { useMqttClient } from '../hooks/useMqttClient'
 import { useTelemetryStore } from '../store/useTelemetryStore'
 
 export function ControlPanel() {
-  const { setBuzzer, setGasThreshold: sendGasThreshold, isConnected } = useMqttClient()
-  const { preferences, setGasThreshold, data } = useTelemetryStore()
+  const { setBuzzer, setGasThreshold: sendGasThreshold } = useMqttClient()
+  const { preferences, setGasThreshold, data, connectionStatus } = useTelemetryStore()
+  const isConnected = connectionStatus === 'connected'
   const latestData = data[data.length - 1]
   const gasAnalog = latestData?.gasA ?? 0
   

@@ -1,19 +1,18 @@
 import { useState } from 'react'
-import { Flame, Sun, Moon, RefreshCw, Clock, BellOff, Bell, Settings, Gauge, MessageSquare } from 'lucide-react'
+import { Flame, Sun, Moon, RefreshCw, Clock, BellOff, Bell, Settings, Gauge, MessageSquare, Video } from 'lucide-react'
 import { format } from 'date-fns'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { ConnectionBadge } from './ConnectionBadge'
 import { SettingsPanel } from './SettingsPanel'
 import { useTelemetryStore } from '../store/useTelemetryStore'
 import { useMqttClient } from '../hooks/useMqttClient'
 
-type Page = 'dashboard' | 'whatsapp'
+interface HeaderProps {}
 
-interface HeaderProps {
-  currentPage: Page
-  onPageChange: (page: Page) => void
-}
-
-export function Header({ currentPage, onPageChange }: HeaderProps) {
+export function Header({}: HeaderProps) {
+  const navigate = useNavigate()
+  const location = useLocation()
+  
   const {
     connectionStatus,
     clientId,
@@ -26,6 +25,8 @@ export function Header({ currentPage, onPageChange }: HeaderProps) {
   const { connect, config } = useMqttClient()
   
   const [showSettings, setShowSettings] = useState(false)
+  
+  const currentPath = location.pathname
 
   const handleThemeToggle = () => {
     setTheme(preferences.theme === 'dark' ? 'light' : 'dark')
@@ -62,30 +63,43 @@ export function Header({ currentPage, onPageChange }: HeaderProps) {
             </div>
             
             {/* Navigation Tabs */}
-            <div className="hidden md:flex items-center gap-2 ml-8">
+            <nav className="hidden md:flex items-center gap-2 ml-8">
               <button
-                onClick={() => onPageChange('dashboard')}
+                onClick={() => navigate('/')}
                 className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-all ${
-                  currentPage === 'dashboard'
-                    ? 'bg-blue-500 text-white shadow-lg shadow-blue-500/30'
+                  currentPath === '/'
+                    ? 'bg-gradient-to-r from-blue-500 to-blue-600 text-white shadow-lg shadow-blue-500/30'
                     : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'
                 }`}
               >
                 <Gauge className="h-4 w-4" />
                 <span>Dashboard</span>
               </button>
+              
               <button
-                onClick={() => onPageChange('whatsapp')}
+                onClick={() => navigate('/live-stream')}
                 className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-all ${
-                  currentPage === 'whatsapp'
-                    ? 'bg-green-500 text-white shadow-lg shadow-green-500/30'
+                  currentPath === '/live-stream'
+                    ? 'bg-gradient-to-r from-red-500 to-orange-600 text-white shadow-lg shadow-red-500/30'
+                    : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'
+                }`}
+              >
+                <Video className="h-4 w-4" />
+                <span>Live Stream</span>
+              </button>
+              
+              <button
+                onClick={() => navigate('/whatsapp')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-all ${
+                  currentPath === '/whatsapp'
+                    ? 'bg-gradient-to-r from-green-500 to-green-600 text-white shadow-lg shadow-green-500/30'
                     : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'
                 }`}
               >
                 <MessageSquare className="h-4 w-4" />
                 <span>WhatsApp</span>
               </button>
-            </div>
+            </nav>
           </div>
 
           {/* Right Section */}

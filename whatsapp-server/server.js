@@ -3,7 +3,7 @@
  * Supports pairing code authentication & fire alerts
  */
 
-import 'dotenv/config';
+import { config } from 'dotenv';
 import express from 'express';
 import cors from 'cors';
 import makeWASocket, {
@@ -19,9 +19,16 @@ import mqtt from 'mqtt';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
+
+// For HTTP fetching (built-in in Node.js 18+)
+const fetch = globalThis.fetch || (await import('node-fetch')).default;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Load environment variables from the same directory as this file
+config({ path: path.join(__dirname, '.env') });
 
 const app = express();
 
@@ -45,15 +52,44 @@ let qrCodeData = null;
 let pairingCode = null;
 let authMethod = 'pairing'; // 'qr' or 'pairing'
 let connectionState = {
-  status: 'disconnected', // disconnected, connecting, syncing, connected
+  status: 'disconnected', // disconnected, connecting, syncing, connected, error
   phone: null,
   syncProgress: 0,
   lastActivity: null,
   authMethod: 'pairing',
   qrCode: null,
+  pairingCode: null,
+  error: null,
 };
 let recipients = [];
 let mqttClient = null;
+let lastSensorData = null; // Track latest sensor readings
+let lastAlertSent = 0; // Prevent spam alerts
+const ALERT_COOLDOWN = 60000; // 1 minute cooldown between alerts
+
+// Load recipients from file
+function loadRecipients() {
+  try {
+    const recipientsFile = path.join(__dirname, 'recipients.json');
+    if (fs.existsSync(recipientsFile)) {
+      const data = fs.readFileSync(recipientsFile, 'utf8');
+      recipients = JSON.parse(data);
+      console.log(`📋 Loaded ${recipients.length} recipients`);
+    }
+  } catch (err) {
+    console.error('Error loading recipients:', err.message);
+  }
+}
+
+// Save recipients to file
+function saveRecipients() {
+  try {
+    const recipientsFile = path.join(__dirname, 'recipients.json');
+    fs.writeFileSync(recipientsFile, JSON.stringify(recipients, null, 2));
+  } catch (err) {
+    console.error('Error saving recipients:', err.message);
+  }
+}
 
 // Logger
 const logger = P({ level: process.env.LOG_LEVEL || 'silent' });
@@ -66,6 +102,8 @@ const MQTT_CONFIG = {
   password: process.env.MQTT_PASSWORD,
   topic_event: process.env.MQTT_TOPIC_EVENT || 'lab/zaks/event',
   topic_alert: process.env.MQTT_TOPIC_ALERT || 'lab/zaks/alert',
+  topic_log: process.env.MQTT_TOPIC_LOG || 'lab/zaks/log',
+  topic_status: process.env.MQTT_TOPIC_STATUS || 'lab/zaks/status',
 };
 
 // Validate required environment variables
@@ -85,15 +123,55 @@ function initMQTT() {
 
   mqttClient.on('connect', () => {
     console.log('✅ MQTT Connected');
-    mqttClient.subscribe([MQTT_CONFIG.topic_event, MQTT_CONFIG.topic_alert]);
+    // Subscribe to all relevant topics
+    mqttClient.subscribe([
+      MQTT_CONFIG.topic_event,
+      MQTT_CONFIG.topic_alert,
+      MQTT_CONFIG.topic_log,
+      MQTT_CONFIG.topic_status,
+      'lab/zaks/fire_photo' // NEW: Subscribe to fire detection with photo
+    ], (err) => {
+      if (err) {
+        console.error('❌ Subscription error:', err);
+      } else {
+        console.log('📥 Subscribed to topics:');
+        console.log(`   - ${MQTT_CONFIG.topic_event} (events)`);
+        console.log(`   - ${MQTT_CONFIG.topic_alert} (fire alerts)`);
+        console.log(`   - ${MQTT_CONFIG.topic_log} (sensor telemetry)`);
+        console.log(`   - ${MQTT_CONFIG.topic_status} (device status)`);
+        console.log(`   - lab/zaks/fire_photo (fire detection photos)`);
+      }
+    });
   });
 
   mqttClient.on('message', async (topic, message) => {
     try {
       const data = JSON.parse(message.toString());
       
+      // Handle fire detection with photo
+      if (topic === 'lab/zaks/fire_photo' && sock && connectionState.status === 'connected') {
+        await handleFireDetectionWithPhoto(data);
+      }
+      
+      // Handle fire alerts
       if (topic === MQTT_CONFIG.topic_alert && sock && connectionState.status === 'connected') {
         await handleFireAlert(data);
+      }
+      
+      // Handle sensor telemetry
+      if (topic === MQTT_CONFIG.topic_log) {
+        lastSensorData = data;
+        await handleSensorData(data);
+      }
+      
+      // Handle events
+      if (topic === MQTT_CONFIG.topic_event) {
+        await handleSensorEvent(data);
+      }
+      
+      // Handle status updates
+      if (topic === MQTT_CONFIG.topic_status) {
+        console.log('📊 Device status:', data.status);
       }
     } catch (err) {
       console.error('MQTT message error:', err);
@@ -103,6 +181,100 @@ function initMQTT() {
   mqttClient.on('error', (err) => {
     console.error('MQTT Error:', err);
   });
+}
+
+// Handle Sensor Data (Telemetry)
+async function handleSensorData(sensorData) {
+  if (!sock || connectionState.status !== 'connected' || recipients.length === 0) {
+    return;
+  }
+
+  const { id, t, h, gasA, gasMv, gasD, flame, alarm, forceAlarm } = sensorData;
+  
+  // Check if alert conditions are met and cooldown passed
+  const now = Date.now();
+  if ((alarm || forceAlarm || flame || gasD) && (now - lastAlertSent) > ALERT_COOLDOWN) {
+    lastAlertSent = now;
+    
+    // Determine alert type
+    let alertType = '';
+    let alertEmoji = '';
+    if (flame) {
+      alertType = 'API TERDETEKSI';
+      alertEmoji = '🔥';
+    } else if (gasD || alarm) {
+      alertType = 'GAS BERBAHAYA';
+      alertEmoji = '☁️';
+    } else if (forceAlarm) {
+      alertType = 'ALARM MANUAL';
+      alertEmoji = '🚨';
+    }
+    
+    // Build alert message
+    let message = `*${alertEmoji} ${alertType} - PERINGATAN!*\n\n`;
+    message += `⚠️ *KONDISI BERBAHAYA TERDETEKSI*\n\n`;
+    message += `📊 *Data Sensor Saat Ini:*\n`;
+    message += `🌡️ Suhu: *${t}°C*\n`;
+    message += `💧 Kelembapan: *${h}%*\n`;
+    message += `☁️ Gas ADC: *${gasA}* (${gasMv}mV)\n`;
+    message += `🔥 Flame: *${flame ? 'TERDETEKSI ⚠️' : 'Normal ✓'}*\n`;
+    message += `💨 Gas Digital: *${gasD ? 'BAHAYA ⚠️' : 'Aman ✓'}*\n\n`;
+    message += `🆔 Device ID: \`${id}\`\n`;
+    message += `⏰ Waktu: ${new Date().toLocaleString('id-ID')}\n\n`;
+    message += `*⚠️ HARAP SEGERA PERIKSA LOKASI SENSOR!*`;
+
+    // Send to all recipients
+    for (const recipient of recipients) {
+      try {
+        const jid = recipient.phoneNumber.includes('@') ? recipient.phoneNumber : `${recipient.phoneNumber}@s.whatsapp.net`;
+        await sock.sendMessage(jid, { text: message });
+        console.log(`✅ Sensor alert sent to ${recipient.name || recipient.phoneNumber}`);
+      } catch (err) {
+        console.error(`❌ Failed to send sensor alert to ${recipient.phoneNumber}:`, err.message);
+      }
+    }
+  }
+}
+
+// Handle Sensor Events (flame_on, etc)
+async function handleSensorEvent(eventData) {
+  if (!sock || connectionState.status !== 'connected' || recipients.length === 0) {
+    return;
+  }
+
+  const { event, data } = eventData;
+  
+  // Only send critical events
+  if (event === 'flame_on' || event === 'gas_alert' || event === 'alarm_triggered') {
+    const now = Date.now();
+    if ((now - lastAlertSent) > ALERT_COOLDOWN) {
+      lastAlertSent = now;
+      
+      let message = `*🚨 EVENT KRITIS*\n\n`;
+      message += `📢 *Event:* ${event}\n`;
+      
+      if (lastSensorData) {
+        message += `\n📊 *Data Sensor Terkini:*\n`;
+        message += `🌡️ Suhu: ${lastSensorData.t}°C\n`;
+        message += `💧 Kelembapan: ${lastSensorData.h}%\n`;
+        message += `☁️ Gas: ${lastSensorData.gasA} ADC\n`;
+        message += `🔥 Flame: ${lastSensorData.flame ? 'Terdeteksi ⚠️' : 'Normal'}\n`;
+      }
+      
+      message += `\n⏰ ${new Date().toLocaleString('id-ID')}`;
+      message += `\n\n*⚠️ SEGERA CEK RUANGAN!*`;
+
+      for (const recipient of recipients) {
+        try {
+          const jid = recipient.phoneNumber.includes('@') ? recipient.phoneNumber : `${recipient.phoneNumber}@s.whatsapp.net`;
+          await sock.sendMessage(jid, { text: message });
+          console.log(`✅ Event alert sent to ${recipient.name || recipient.phoneNumber}`);
+        } catch (err) {
+          console.error(`❌ Failed to send event alert to ${recipient.phoneNumber}:`, err.message);
+        }
+      }
+    }
+  }
 }
 
 // Handle Fire Alert
@@ -133,16 +305,183 @@ async function handleFireAlert(alertData) {
   // Send to all recipients
   for (const recipient of recipients) {
     try {
-      const jid = recipient.includes('@') ? recipient : `${recipient}@s.whatsapp.net`;
+      // recipient is object {phoneNumber, name, id}
+      const phoneNumber = recipient.phoneNumber || recipient;
+      const jid = phoneNumber.includes('@') ? phoneNumber : `${phoneNumber}@s.whatsapp.net`;
       
       // Send message
       await sock.sendMessage(jid, { text: message });
       
-      console.log(`✅ Fire alert sent to ${recipient}`);
+      const displayName = recipient.name || phoneNumber;
+      console.log(`✅ Fire alert sent to ${displayName}`);
     } catch (err) {
-      console.error(`❌ Failed to send to ${recipient}:`, err);
+      const displayName = recipient.name || recipient.phoneNumber || recipient;
+      console.error(`❌ Failed to send to ${displayName}:`, err);
     }
   }
+}
+
+// Handle Fire Detection with Photo (NEW FEATURE!)
+async function handleFireDetectionWithPhoto(data) {
+  if (recipients.length === 0) {
+    console.log('⚠️  No recipients configured for fire photo alert');
+    return;
+  }
+
+  console.log('📸 Handling fire detection with photo...');
+  console.log('   Detection ID:', data.detection?.id);
+  console.log('   Snapshot data:', JSON.stringify(data.snapshot, null, 2));
+
+  const { detection, snapshot } = data;
+
+  // Check cooldown to prevent spam
+  const now = Date.now();
+  if ((now - lastAlertSent) < ALERT_COOLDOWN) {
+    console.log(`⏳ Cooldown active. Skipping alert (${Math.round((ALERT_COOLDOWN - (now - lastAlertSent)) / 1000)}s remaining)`);
+    return;
+  }
+  lastAlertSent = now;
+
+  // Build detailed alert message
+  const confidencePercent = (detection.confidence * 100).toFixed(1);
+  const geminiPercent = detection.geminiScore ? (detection.geminiScore * 100).toFixed(1) : 'N/A';
+  
+  let message = `*🔥 DETEKSI API DENGAN BUKTI FOTO!*\n\n`;
+  message += `⚠️ *PERINGATAN: API TERDETEKSI*\n\n`;
+  
+  message += `📊 *Tingkat Keyakinan:*\n`;
+  message += `🎯 YOLO Detection: *${confidencePercent}%*\n`;
+  if (detection.geminiVerified) {
+    message += `🤖 Gemini AI Verification: *${geminiPercent}%* ✅\n`;
+    if (detection.geminiReason) {
+      message += `💭 AI Analysis: _${detection.geminiReason}_\n`;
+    }
+  }
+  message += `\n`;
+
+  message += `📷 *Sumber:*\n`;
+  message += `📍 Camera: ${detection.cameraId}\n`;
+  message += `🌐 IP Address: ${detection.cameraIp}\n`;
+  message += `🤖 Model: ${detection.yoloModel}\n`;
+  message += `\n`;
+
+  message += `📐 *Lokasi Api di Frame:*\n`;
+  message += `• X: ${detection.bbox.x1.toFixed(0)} - ${detection.bbox.x2.toFixed(0)}\n`;
+  message += `• Y: ${detection.bbox.y1.toFixed(0)} - ${detection.bbox.y2.toFixed(0)}\n`;
+  message += `• Size: ${detection.bbox.width.toFixed(0)}×${detection.bbox.height.toFixed(0)}px\n`;
+  message += `\n`;
+
+  message += `⏰ *Waktu Deteksi:*\n`;
+  message += `${new Date(detection.timestamp).toLocaleString('id-ID', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  })}\n\n`;
+
+  message += `*⚠️ TINDAKAN YANG HARUS DILAKUKAN:*\n`;
+  message += `1️⃣ Periksa lokasi kamera SEGERA\n`;
+  message += `2️⃣ Pastikan tidak ada asap atau api\n`;
+  message += `3️⃣ Hubungi petugas keamanan jika perlu\n`;
+  message += `4️⃣ Evakuasi jika situasi berbahaya\n\n`;
+  
+  message += `🆔 Detection ID: \`${detection.id}\``;
+
+  // Send to all recipients
+  for (const recipient of recipients) {
+    try {
+      const jid = recipient.phoneNumber.includes('@') 
+        ? recipient.phoneNumber 
+        : `${recipient.phoneNumber}@s.whatsapp.net`;
+
+      // Try multiple path resolution strategies
+      let photoPath = null;
+      let photoBuffer = null;
+      
+      // Strategy 1: Try fullPath from MQTT (absolute path from proxy-server)
+      if (snapshot.fullPath) {
+        const fullPath = snapshot.fullPath.replace(/\//g, path.sep); // Normalize slashes
+        console.log(`   Trying fullPath: ${fullPath}`);
+        
+        if (fs.existsSync(fullPath)) {
+          photoPath = fullPath;
+          console.log(`   ✅ Found photo at fullPath`);
+        } else {
+          console.log(`   ❌ Photo not found at fullPath`);
+        }
+      }
+      
+      // Strategy 2: Try relative path from parent directory
+      if (!photoPath && snapshot.filename) {
+        const parentDir = path.resolve(__dirname, '..');
+        const relativePath = path.join(parentDir, 'proxy-server', 'uploads', 'fire-detections', snapshot.filename);
+        console.log(`   Trying relativePath: ${relativePath}`);
+        
+        if (fs.existsSync(relativePath)) {
+          photoPath = relativePath;
+          console.log(`   ✅ Found photo at relativePath`);
+        } else {
+          console.log(`   ❌ Photo not found at relativePath`);
+        }
+      }
+      
+      // Strategy 3: Fetch via HTTP from proxy server
+      if (!photoPath && snapshot.url) {
+        try {
+          console.log(`   Trying HTTP fetch: http://localhost:8080${snapshot.url}`);
+          const response = await fetch(`http://localhost:8080${snapshot.url}`);
+          
+          if (response.ok) {
+            photoBuffer = Buffer.from(await response.arrayBuffer());
+            console.log(`   ✅ Downloaded photo via HTTP (${photoBuffer.length} bytes)`);
+          } else {
+            console.log(`   ❌ HTTP fetch failed: ${response.status}`);
+          }
+        } catch (httpError) {
+          console.log(`   ❌ HTTP fetch error: ${httpError.message}`);
+        }
+      }
+
+      // Read photo buffer if we have a valid path
+      if (photoPath && !photoBuffer) {
+        try {
+          photoBuffer = fs.readFileSync(photoPath);
+          console.log(`   ✅ Read photo from disk (${photoBuffer.length} bytes)`);
+        } catch (readError) {
+          console.log(`   ❌ Failed to read photo: ${readError.message}`);
+          photoBuffer = null;
+        }
+      }
+
+      // Send message with photo if available
+      if (photoBuffer && photoBuffer.length > 0) {
+        console.log(`   📤 Sending photo to ${recipient.name || recipient.phoneNumber}...`);
+        
+        // Send image with caption
+        await sock.sendMessage(jid, {
+          image: photoBuffer,
+          caption: message,
+          mimetype: 'image/jpeg',
+        });
+        
+        console.log(`✅ Fire photo alert sent to ${recipient.name || recipient.phoneNumber}`);
+      } else {
+        // Fallback: send text only if photo not available
+        console.log(`   ⚠️ Photo not available, sending text only to ${recipient.name || recipient.phoneNumber}...`);
+        const textMessage = message + `\n\n⚠️ _Foto tidak tersedia pada saat pengiriman_`;
+        
+        await sock.sendMessage(jid, { text: textMessage });
+        console.log(`✅ Fire text alert sent to ${recipient.name || recipient.phoneNumber}`);
+      }
+    } catch (err) {
+      console.error(`❌ Failed to send fire photo alert to ${recipient.phoneNumber}:`, err.message);
+    }
+  }
+
+  console.log('✅ Fire detection photo alerts completed');
 }
 
 // Send Safe Status
@@ -164,6 +503,10 @@ async function sendSafeStatus(recipient) {
 
 // Connect to WhatsApp (supports both QR and Pairing)
 async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
+  console.log(`\n📞 connectToWhatsApp() called with:`);
+  console.log(`   Phone: ${phoneNumber}`);
+  console.log(`   Method: ${method}\n`);
+  
   try {
     connectionState.status = 'connecting';
     connectionState.authMethod = method;
@@ -175,9 +518,15 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
       fs.mkdirSync(authDir, { recursive: true });
     }
     
+    console.log(`📁 Auth directory: ${authDir}`);
+    
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
-    const { version } = await fetchLatestBaileysVersion();
+    console.log(`✅ Auth state loaded`);
+    
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    console.log(`📦 Using Baileys version: ${version.join('.')}, Latest: ${isLatest}`);
 
+    // Create socket with proper configuration
     sock = makeWASocket({
       version,
       auth: {
@@ -185,14 +534,15 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
         keys: makeCacheableSignalKeyStore(state.keys, logger),
       },
       logger,
-      printQRInTerminal: method === 'qr', // Print QR in terminal for QR method
-      browser: [
-        process.env.WA_BROWSER_NAME || 'Fire Detection System',
-        process.env.WA_BROWSER_TYPE || 'Chrome',
-        process.env.WA_BROWSER_VERSION || '110.0.0'
-      ],
+      printQRInTerminal: false, // Never print QR to terminal
+      browser: ['Fire Detection System', 'Chrome', '110.0.0'],
       defaultQueryTimeoutMs: undefined,
+      getMessage: async (key) => {
+        return { conversation: '' };
+      },
     });
+    
+    console.log(`✅ Socket created`);
 
     // Handle authentication based on method
     if (!sock.authState.creds.registered) {
@@ -201,22 +551,113 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
         const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
         connectionState.phone = cleanPhone;
         
-        console.log(`📱 Requesting pairing code for ${cleanPhone}...`);
+        console.log(`\n${'='.repeat(70)}`);
+        console.log(`📱 PAIRING CODE MODE ACTIVATED`);
+        console.log(`${'='.repeat(70)}`);
+        console.log(`📞 Phone Number: +${cleanPhone}`);
+        console.log(`⏳ Initializing secure connection...\n`);
         
-        setTimeout(async () => {
+        // Aggressive retry mechanism
+        let attempts = 0;
+        const maxAttempts = 20;  // Increased from 10 to 20
+        let pairingInterval;
+        
+        const requestPairing = async () => {
+          attempts++;
+          console.log(`[Attempt ${attempts}/${maxAttempts}] Checking socket readiness...`);
+          
           try {
+            // Check socket exists
+            if (!sock) {
+              throw new Error('Socket is null - connection failed');
+            }
+            
+            // Check if requestPairingCode method exists
+            if (typeof sock.requestPairingCode !== 'function') {
+              if (attempts < maxAttempts) {
+                console.log(`   ⏳ Socket not ready yet, waiting 1 second...`);
+                return; // Continue interval
+              } else {
+                throw new Error('Socket.requestPairingCode() not available after 20 seconds');
+              }
+            }
+            
+            // Method is available, try to request pairing code
+            console.log(`   ✅ Socket ready! Requesting pairing code...`);
+            clearInterval(pairingInterval); // Stop retry loop
+            
             pairingCode = await sock.requestPairingCode(cleanPhone);
-            console.log(`🔑 Pairing Code: ${pairingCode}`);
+            
+            if (!pairingCode) {
+              throw new Error('Pairing code returned empty');
+            }
+            
+            // Success! Display the code
+            console.log(`\n${'='.repeat(70)}`);
+            console.log(`✅ PAIRING CODE GENERATED SUCCESSFULLY!`);
+            console.log(`${'='.repeat(70)}`);
+            console.log(`\n� YOUR PAIRING CODE: *${pairingCode}*\n`);
+            console.log(`📱 Phone Number: +${cleanPhone}`);
+            console.log(`⏰ Code expires in: 60 seconds`);
+            console.log(`\n${'─'.repeat(70)}`);
+            console.log(`📋 HOW TO USE THIS CODE:\n`);
+            console.log(`   1️⃣  Open WhatsApp on your phone`);
+            console.log(`   2️⃣  Tap Menu (⋮) → Settings`);
+            console.log(`   3️⃣  Tap "Linked Devices"`);
+            console.log(`   4️⃣  Tap "Link a Device"`);
+            console.log(`   5️⃣  Tap "Link with phone number instead"`);
+            console.log(`   6️⃣  Enter this code: *${pairingCode}*`);
+            console.log(`   7️⃣  Wait for connection...\n`);
+            console.log(`${'─'.repeat(70)}`);
+            console.log(`⚠️  IMPORTANT:`);
+            console.log(`   • Don't share this code with anyone`);
+            console.log(`   • Code is valid for 1 minute only`);
+            console.log(`   • Make sure you have internet connection`);
+            console.log(`${'='.repeat(70)}\n`);
+            
             connectionState.pairingCode = pairingCode;
+            connectionState.status = 'waiting_pairing';
+            
           } catch (err) {
-            console.error('❌ Failed to request pairing code:', err);
+            clearInterval(pairingInterval);
+            
+            console.error('\n' + '='.repeat(70));
+            console.error('❌ PAIRING CODE GENERATION FAILED');
+            console.error('='.repeat(70));
+            console.error(`Error Type: ${err.name}`);
+            console.error(`Error Message: ${err.message}`);
+            
+            if (err.stack) {
+              console.error(`\nDetailed Error:\n${err.stack.split('\n').slice(0, 5).join('\n')}`);
+            }
+            
+            console.error('\n📋 TROUBLESHOOTING STEPS:');
+            console.error('   1. Check phone number format: 628xxxxxxxxxx (no +, spaces, or dashes)');
+            console.error('   2. Delete old session: curl -X POST http://localhost:3001/api/whatsapp/delete-session');
+            console.error('   3. Restart server: Ctrl+C then start again');
+            console.error('   4. Check Baileys version compatibility');
+            console.error('   5. Try QR code method instead');
+            console.error('='.repeat(70) + '\n');
+            
             connectionState.status = 'error';
+            connectionState.error = err.message;
           }
-        }, 3000);
+        };
+        
+        // Start retry loop - check every 1 second
+        console.log(`Starting pairing code request loop...\n`);
+        pairingInterval = setInterval(requestPairing, 1000);
+        
+        // Initial attempt after 2 seconds
+        setTimeout(requestPairing, 2000);
+        
       } else if (method === 'qr') {
-        // QR Code Method - QR will be generated in connection.update event
-        console.log('📱 Waiting for QR code...');
+        // QR Code Method
+        console.log('\n📱 QR CODE MODE');
+        console.log('Waiting for QR code generation...\n');
       }
+    } else {
+      console.log('\n✅ Already registered! Connecting to existing session...\n');
     }
 
     // Save credentials on update
@@ -224,59 +665,80 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
 
     // Handle connection updates
     sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect, qr } = update;
+      try {
+        const { connection, lastDisconnect, qr } = update;
 
-      if (qr) {
-        // Generate QR Code as Data URL
-        qrCodeData = await qrcode.toDataURL(qr);
-        connectionState.qrCode = qrCodeData;
-        console.log('📱 QR Code generated!');
-      }
+        if (qr) {
+          // Generate QR Code as Data URL
+          qrCodeData = await qrcode.toDataURL(qr);
+          connectionState.qrCode = qrCodeData;
+          console.log('📱 QR Code generated!');
+        }
 
-      if (connection === 'close') {
-        const shouldReconnect =
-          (lastDisconnect?.error instanceof Boom &&
-            lastDisconnect.error.output?.statusCode !== DisconnectReason.loggedOut);
+        if (connection === 'close') {
+          const shouldReconnect =
+            (lastDisconnect?.error instanceof Boom &&
+              lastDisconnect.error.output?.statusCode !== DisconnectReason.loggedOut);
 
-        console.log('Connection closed:', lastDisconnect?.error, 'Reconnecting:', shouldReconnect);
+          const reason = lastDisconnect?.error?.output?.statusCode;
+          console.log(`Connection closed. Reason: ${reason}. Reconnecting: ${shouldReconnect}`);
 
-        if (shouldReconnect) {
-          setTimeout(() => connectToWhatsApp(phoneNumber), 5000);
-        } else {
-          connectionState.status = 'disconnected';
+          if (shouldReconnect) {
+            connectionState.status = 'connecting';
+            setTimeout(() => connectToWhatsApp(connectionState.phone, authMethod), 5000);
+          } else {
+            connectionState.status = 'disconnected';
+            connectionState.error = null;
+            pairingCode = null;
+            qrCodeData = null;
+          }
+        } else if (connection === 'connecting') {
+          connectionState.status = 'connecting';
+          console.log('🔄 Connecting to WhatsApp...');
+        } else if (connection === 'open') {
+          console.log('\n' + '='.repeat(60));
+          console.log('✅ WhatsApp Connected Successfully!');
+          console.log('🎉 Ready to send fire alerts');
+          console.log('='.repeat(60) + '\n');
+          
+          connectionState.status = 'connected';
+          connectionState.lastActivity = Date.now();
+          connectionState.error = null;
+          
+          // Clear auth data
           pairingCode = null;
           qrCodeData = null;
+          connectionState.pairingCode = null;
+          connectionState.qrCode = null;
         }
-      } else if (connection === 'connecting') {
-        connectionState.status = 'connecting';
-      } else if (connection === 'open') {
-        console.log('✅ WhatsApp Connected!');
-        connectionState.status = 'connected';
-        connectionState.lastActivity = Date.now();
-        
-        // Clear auth data
-        pairingCode = null;
-        qrCodeData = null;
-        connectionState.pairingCode = null;
-        connectionState.qrCode = null;
+      } catch (err) {
+        console.error('❌ Error in connection.update handler:', err);
       }
     });
 
     // Handle message sync
     sock.ev.on('messaging-history.set', ({ messages, chats, contacts, isLatest }) => {
-      console.log(`📥 Syncing... Messages: ${messages.length}, Chats: ${chats.length}`);
-      connectionState.status = 'syncing';
-      connectionState.syncProgress = isLatest ? 100 : 50;
+      try {
+        console.log(`📥 Syncing... Messages: ${messages.length}, Chats: ${chats.length}`);
+        connectionState.status = 'syncing';
+        connectionState.syncProgress = isLatest ? 100 : 50;
+      } catch (err) {
+        console.error('❌ Error in messaging-history.set handler:', err);
+      }
     });
 
     // Handle messages
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type === 'notify') {
-        for (const msg of messages) {
-          if (!msg.key.fromMe && msg.message) {
-            console.log('📨 Message received:', msg.key.remoteJid);
+      try {
+        if (type === 'notify') {
+          for (const msg of messages) {
+            if (!msg.key.fromMe && msg.message) {
+              console.log('📨 Message received:', msg.key.remoteJid);
+            }
           }
         }
+      } catch (err) {
+        console.error('❌ Error in messages.upsert handler:', err);
       }
     });
 
@@ -309,12 +771,23 @@ async function disconnectWhatsApp() {
 }
 
 // Delete session
-function deleteSession() {
+async function deleteSession() {
+  // First disconnect if connected
+  if (sock) {
+    try {
+      await sock.logout();
+    } catch (err) {
+      console.error('Logout error:', err.message);
+    }
+    sock = null;
+  }
+  
   const authDir = path.join(__dirname, 'auth_info');
   if (fs.existsSync(authDir)) {
     fs.rmSync(authDir, { recursive: true, force: true });
     console.log('🗑️ Session deleted');
   }
+  
   sock = null;
   connectionState = {
     status: 'disconnected',
@@ -324,35 +797,67 @@ function deleteSession() {
     authMethod: 'pairing',
     pairingCode: null,
     qrCode: null,
+    error: null,
   };
   authMethod = 'pairing';
   pairingCode = null;
   qrCodeData = null;
+  recipients = [];
 }
 
 // ==================== API ROUTES ====================
 
 // Get connection status
 app.get('/api/whatsapp/status', (req, res) => {
+  const hasSession = fs.existsSync(path.join(__dirname, 'auth_info'));
   res.json({
     ...connectionState,
     pairingCode: pairingCode,
     qrCode: qrCodeData,
-    hasSession: fs.existsSync(path.join(__dirname, 'auth_info')),
+    hasSession: hasSession,
+    connected: connectionState.status === 'connected',
+    recipientCount: recipients.length,
   });
 });
 
 // Start WhatsApp connection
 app.post('/api/whatsapp/start', async (req, res) => {
-  const { phoneNumber, method = 'pairing' } = req.body;
+  try {
+    console.log('📞 API /start called with body:', req.body);
+    const { phoneNumber, method = 'pairing' } = req.body;
 
-  // Validate based on method
-  if (method === 'pairing' && !phoneNumber) {
-    return res.status(400).json({ error: 'Phone number required for pairing code method' });
+    // Validate based on method
+    if (method === 'pairing' && !phoneNumber) {
+      return res.status(400).json({ error: 'Phone number required for pairing code method' });
+    }
+
+    const result = await connectToWhatsApp(phoneNumber, method);
+    console.log('✅ connectToWhatsApp result:', result);
+    res.json(result);
+  } catch (err) {
+    console.error('❌ Error in /start endpoint:', err);
+    res.status(500).json({ error: err.message, stack: err.stack });
   }
+});
 
-  const result = await connectToWhatsApp(phoneNumber, method);
-  res.json(result);
+// Connect endpoint (alias for start)
+app.post('/api/whatsapp/connect', async (req, res) => {
+  try {
+    console.log('📞 API /connect called with body:', req.body);
+    const { phoneNumber, method = 'pairing' } = req.body;
+
+    // Validate based on method
+    if (method === 'pairing' && !phoneNumber) {
+      return res.status(400).json({ error: 'Phone number required for pairing code method' });
+    }
+
+    const result = await connectToWhatsApp(phoneNumber, method);
+    console.log('✅ connectToWhatsApp result:', result);
+    res.json(result);
+  } catch (err) {
+    console.error('❌ Error in /connect endpoint:', err);
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
 });
 
 // Stop WhatsApp connection
@@ -362,9 +867,9 @@ app.post('/api/whatsapp/stop', async (req, res) => {
 });
 
 // Delete session
-app.post('/api/whatsapp/delete-session', (req, res) => {
-  deleteSession();
-  res.json({ success: true });
+app.post('/api/whatsapp/delete-session', async (req, res) => {
+  await deleteSession();
+  res.json({ success: true, message: 'Session deleted successfully' });
 });
 
 // Get recipients
@@ -380,22 +885,38 @@ app.post('/api/whatsapp/recipients', (req, res) => {
     return res.status(400).json({ error: 'Phone number required' });
   }
 
+  const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
+  
+  // Check if already exists
+  const exists = recipients.find(r => r.phoneNumber === cleanPhone);
+  if (exists) {
+    return res.status(400).json({ error: 'Phone number already added' });
+  }
+
   const recipient = {
     id: Date.now().toString(),
-    phoneNumber: phoneNumber.replace(/[^0-9]/g, ''),
-    name: name || phoneNumber,
+    phoneNumber: cleanPhone,
+    name: name || cleanPhone,
     addedAt: Date.now(),
   };
 
   recipients.push(recipient);
+  saveRecipients();
   res.json({ success: true, recipient });
 });
 
 // Remove recipient
 app.delete('/api/whatsapp/recipients/:id', (req, res) => {
   const { id } = req.params;
+  const initialLength = recipients.length;
   recipients = recipients.filter((r) => r.id !== id);
-  res.json({ success: true });
+  
+  if (recipients.length < initialLength) {
+    saveRecipients();
+    res.json({ success: true, message: 'Recipient removed' });
+  } else {
+    res.status(404).json({ error: 'Recipient not found' });
+  }
 });
 
 // Test send message
@@ -410,6 +931,72 @@ app.post('/api/whatsapp/test-send', async (req, res) => {
   res.json({ success });
 });
 
+// Get latest sensor data
+app.get('/api/whatsapp/sensor-status', (req, res) => {
+  if (!lastSensorData) {
+    return res.json({ 
+      success: false, 
+      message: 'No sensor data available yet' 
+    });
+  }
+  
+  res.json({ 
+    success: true, 
+    data: lastSensorData,
+    timestamp: new Date(),
+    mqttConnected: mqttClient?.connected || false,
+    whatsappConnected: connectionState.status === 'connected'
+  });
+});
+
+// Send current sensor status to specific recipient
+app.post('/api/whatsapp/send-sensor-status', async (req, res) => {
+  const { recipient } = req.body;
+
+  if (!sock || connectionState.status !== 'connected') {
+    return res.status(400).json({ error: 'WhatsApp not connected' });
+  }
+
+  if (!recipient) {
+    return res.status(400).json({ error: 'Recipient required' });
+  }
+
+  if (!lastSensorData) {
+    return res.status(400).json({ error: 'No sensor data available' });
+  }
+
+  try {
+    const { id, t, h, gasA, gasMv, gasD, flame, alarm } = lastSensorData;
+    
+    let message = `*📊 STATUS SENSOR TERKINI*\n\n`;
+    message += `🆔 Device: \`${id}\`\n\n`;
+    message += `*Pembacaan Sensor:*\n`;
+    message += `🌡️ Suhu: *${t}°C*\n`;
+    message += `💧 Kelembapan: *${h}%*\n`;
+    message += `☁️ Gas ADC: *${gasA}* (${gasMv}mV)\n`;
+    message += `🔥 Flame: *${flame ? 'Terdeteksi ⚠️' : 'Normal ✓'}*\n`;
+    message += `💨 Gas Digital: *${gasD ? 'Bahaya ⚠️' : 'Aman ✓'}*\n`;
+    message += `🚨 Alarm: *${alarm ? 'AKTIF ⚠️' : 'Tidak Aktif ✓'}*\n\n`;
+    
+    // Status keseluruhan
+    if (flame || gasD || alarm) {
+      message += `⚠️ *STATUS: PERINGATAN*\n`;
+    } else {
+      message += `✅ *STATUS: AMAN*\n`;
+    }
+    
+    message += `\n⏰ ${new Date().toLocaleString('id-ID')}`;
+
+    const jid = recipient.includes('@') ? recipient : `${recipient}@s.whatsapp.net`;
+    await sock.sendMessage(jid, { text: message });
+    
+    res.json({ success: true, message: 'Sensor status sent successfully' });
+  } catch (err) {
+    console.error('Failed to send sensor status:', err);
+    res.status(500).json({ error: 'Failed to send message', details: err.message });
+  }
+});
+
 // ==================== START SERVER ====================
 
 const PORT = process.env.WA_PORT || 3001;
@@ -420,14 +1007,46 @@ app.listen(PORT, () => {
   console.log(`📡 Running on http://localhost:${PORT}`);
   console.log(`${'='.repeat(60)}\n`);
   
+  // Load saved recipients
+  loadRecipients();
+  
   // Initialize MQTT
   initMQTT();
+  
+  console.log('💡 To connect WhatsApp:');
+  console.log('   1. Open dashboard at http://localhost:5173');
+  console.log('   2. Go to WhatsApp Settings');
+  console.log('   3. Enter your phone number');
+  console.log('   4. Click "Generate Pairing Code"');
+  console.log('   5. Enter the code in WhatsApp app\n');
 });
 
 // Graceful shutdown
 process.on('SIGINT', async () => {
-  console.log('\n⚠️  Shutting down...');
+  console.log('\n⚠️  SIGINT received - shutting down gracefully...');
+  console.log('Call stack:', new Error().stack);
   await disconnectWhatsApp();
   if (mqttClient) mqttClient.end();
   process.exit(0);
+});
+
+// Global error handlers
+process.on('uncaughtException', (err) => {
+  console.error('\n' + '='.repeat(70));
+  console.error('💥 UNCAUGHT EXCEPTION');
+  console.error('='.repeat(70));
+  console.error('Error:', err.message);
+  console.error('Stack:', err.stack);
+  console.error('='.repeat(70) + '\n');
+  // Don't exit - keep server running
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('\n' + '='.repeat(70));
+  console.error('💥 UNHANDLED PROMISE REJECTION');
+  console.error('='.repeat(70));
+  console.error('Reason:', reason);
+  console.error('Promise:', promise);
+  console.error('='.repeat(70) + '\n');
+  // Don't exit - keep server running
 });
