@@ -1,0 +1,19 @@
+{
+    "esp32_cam_url": "http://10.148.218.219:81/stream",
+    "model_path": "fire_training/fire_yolov8n_best.pt",
+    
+    "mqtt": {
+        "enabled": true,
+        "host": "13.213.57.228",
+        "port": 1883,
+        "user": "zaks",
+        "password": "engganngodinginginmcu",
+        "topic_alert": "lab/zaks/alert",
+        "topic_event": "lab/zaks/event"
+    },
+    
+    "display_window": true,
+    "save_detection_images": true,
+    "log_dir": "logs",
+    "recordings_dir": "recordings"
+}

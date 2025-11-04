@@ -1,0 +1,23 @@
+{
+    "model_path": "fire_training/fire_yolov8n_best.pt",
+    "webcam_id": 0,
+    "conf_threshold": 0.45,
+    "high_conf_threshold": 0.60,
+    "critical_conf_threshold": 0.75,
+    "min_fire_area": 150,
+    "max_fire_area": 300000,
+    "fire_pixel_ratio_threshold": 0.25,
+    "high_confidence_pixel_ratio": 0.40,
+    "detection_history_size": 10,
+    "min_consistent_detections": 7,
+    "enable_motion_verification": true,
+    "motion_threshold": 3.0,
+    "enable_fire_enhancement": true,
+    "saturation_boost": 2.2,
+    "brightness_boost": 1.6,
+    "display_window": true,
+    "save_detections": true,
+    "enable_recording": true,
+    "show_debug_info": true,
+    "alert_sound": false
+}

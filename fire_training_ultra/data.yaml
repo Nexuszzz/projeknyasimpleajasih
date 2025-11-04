@@ -1,0 +1,13 @@
+names:
+- Ates
+- fire
+nc: 2
+roboflow:
+  license: CC BY 4.0
+  project: fire-detect-with-lighter
+  url: https://universe.roboflow.com/newdetectfire/fire-detect-with-lighter/dataset/1
+  version: 1
+  workspace: newdetectfire
+test: c:\Users\NAUFAL\Downloads\fire detect with lighter.v1i.yolov8\test\images
+train: c:\Users\NAUFAL\Downloads\fire detect with lighter.v1i.yolov8\train\images
+val: c:\Users\NAUFAL\Downloads\fire detect with lighter.v1i.yolov8\valid\images

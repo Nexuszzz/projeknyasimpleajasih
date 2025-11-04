@@ -1,0 +1,27 @@
+# Requirements for Ultra-Accurate Fire Detection - ESP32-CAM + MQTT
+# Install: pip install -r requirements_esp32_ultra.txt
+
+# Core ML/CV
+ultralytics>=8.0.0          # YOLOv8 model
+opencv-python>=4.8.0        # Computer vision
+numpy>=1.24.0               # Array operations
+torch>=2.0.0                # PyTorch (for YOLOv8)
+torchvision>=0.15.0         # Vision utilities
+
+# MQTT
+paho-mqtt>=1.6.1            # MQTT client
+
+# Network/HTTP
+requests>=2.31.0            # HTTP requests for ESP32-CAM stream
+
+# Utilities
+Pillow>=10.0.0              # Image processing (optional, for Gemini)
+python-dateutil>=2.8.2      # Date utilities
+
+# Optional (for Gemini AI verification)
+# google-genai>=1.46.0      # Gemini 2.5 Flash API
+
+# Development/Testing
+# pytest>=7.4.0             # Testing
+# black>=23.0.0             # Code formatting
+# flake8>=6.0.0             # Linting

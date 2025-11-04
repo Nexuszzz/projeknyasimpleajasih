@@ -23,13 +23,28 @@ from pathlib import Path
 # ============ MQTT ============
 import paho.mqtt.client as mqtt
 
+# ============ IP AUTO-DISCOVERY ============
+try:
+    from esp32_ip_manager import auto_discover_and_update
+    IP_MANAGER_AVAILABLE = True
+except ImportError:
+    IP_MANAGER_AVAILABLE = False
+    print("⚠️  esp32_ip_manager.py not found - auto-discovery disabled")
+
 
 class YOLOv10FireDetectionMQTT:
-    def __init__(self, config_path="config_yolov10.json"):
+    def __init__(self, config_path="config_yolov10.json", auto_discover=True):
         """Initialize fire detection with MQTT"""
         print("\n" + "="*70)
         print("🔥 ESP32-CAM FIRE DETECTION - YOLOv10 + MQTT")
         print("="*70)
+        
+        # Auto-discover ESP32-CAM IP from MQTT
+        if auto_discover and IP_MANAGER_AVAILABLE:
+            print("\n🔍 Auto-discovering ESP32-CAM IP...")
+            discovered_url = auto_discover_and_update()
+            if discovered_url:
+                print(f"✅ Auto-discovered: {discovered_url}")
         
         self.config = self.load_config(config_path)
         self.setup_directories()
@@ -104,7 +119,7 @@ class YOLOv10FireDetectionMQTT:
         else:
             # Create default config
             cfg = {
-                "esp32_cam_url": "http://10.75.111.90:81/stream",
+                "esp32_cam_url": "http://10.148.218.219:81/stream",  # Placeholder - will be auto-discovered
                 "model_path": "models/fire.pt",
                 "conf_threshold": 0.25,
                 "high_conf_threshold": 0.45,
@@ -228,13 +243,29 @@ class YOLOv10FireDetectionMQTT:
         url = self.config['esp32_cam_url']
         print(f"\n🔌 Connecting to ESP32-CAM: {url}")
         
-        try:
-            r = requests.get(url, stream=True, timeout=5)
-            if r.status_code == 200:
-                print("✅ Stream connected successfully!")
-                return r
-        except Exception as e:
-            print(f"❌ Stream connection error: {e}")
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                r = requests.get(url, stream=True, timeout=5)
+                if r.status_code == 200:
+                    print("✅ Stream connected successfully!")
+                    return r
+            except Exception as e:
+                print(f"❌ Stream connection error (attempt {attempt+1}/{max_retries}): {e}")
+                
+                # Try auto-discover on failure
+                if attempt < max_retries - 1 and IP_MANAGER_AVAILABLE:
+                    print("🔄 Attempting auto-discovery...")
+                    discovered_url = auto_discover_and_update()
+                    if discovered_url:
+                        self.config['esp32_cam_url'] = discovered_url
+                        url = discovered_url
+                        print(f"✅ Retrying with new URL: {url}")
+                        time.sleep(2)
+                        continue
+                
+                if attempt < max_retries - 1:
+                    time.sleep(3)
         
         return None
     

@@ -1,7 +1,7 @@
 {
   "model_path": "fire_yolov8s_ultra_best.pt",
   "use_esp32_cam": true,
-  "esp32_cam_url": "http://10.75.111.108:81/stream",
+  "esp32_cam_url": "http://10.185.89.219:81/stream",
   "webcam_id": 0,
   "conf_threshold": 0.45,
   "high_conf_threshold": 0.65,
@@ -25,5 +25,8 @@
     "topic_event": "lab/zaks/event"
   },
   "alert_cooldown": 5,
-  "detections_dir": "detections"
+  "detections_dir": "detections",
+  "whatsapp_enabled": true,
+  "whatsapp_cooldown": 60,
+  "proxy_server_url": "http://localhost:8080"
 }

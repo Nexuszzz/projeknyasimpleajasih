@@ -94,7 +94,7 @@ class YOLOv10FireDetection:
         else:
             # Default configuration
             default_config = {
-                "esp32_cam_url": "http://192.168.2.100:81/stream",
+                "esp32_cam_url": "http://10.75.111.90:81/stream",
                 "model_path": "models/fire.pt",
                 "conf_threshold": 0.25,
                 "high_conf_threshold": 0.45,

@@ -12,6 +12,13 @@ torchvision>=0.15.0         # Computer vision utilities
 requests>=2.31.0            # HTTP requests untuk stream ESP32-CAM
 urllib3>=2.0.0              # URL handling
 
+# Web Dashboard
+flask>=2.3.0                # Web framework
+flask-cors>=4.0.0           # CORS support untuk web dashboard
+
+# MQTT Support
+paho-mqtt>=1.6.1            # MQTT client untuk IoT integration
+
 # Utilities
 Pillow>=10.0.0              # Image processing
 tqdm>=4.65.0                # Progress bars

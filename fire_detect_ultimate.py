@@ -27,6 +27,16 @@ from pathlib import Path
 import warnings
 warnings.filterwarnings('ignore')
 
+# Import WhatsApp helper
+try:
+    from fire_whatsapp_helper import send_fire_photo_to_whatsapp
+    WHATSAPP_HELPER_AVAILABLE = True
+    print("✅ WhatsApp helper loaded successfully")
+except ImportError as e:
+    WHATSAPP_HELPER_AVAILABLE = False
+    print(f"⚠️  WhatsApp helper not available: {e}")
+    print("   Fire detection will work but photos won't be sent to WhatsApp")
+
 # Optional imports
 try:
     import paho.mqtt.client as mqtt
@@ -219,12 +229,23 @@ class UltimateDetector:
         self.fcnt = 0
         self.st = time.time()
         
+        # WhatsApp integration
+        self.whatsapp_enabled = self.cfg.get('whatsapp_enabled', True) and WHATSAPP_HELPER_AVAILABLE
+        self.whatsapp_cooldown = self.cfg.get('whatsapp_cooldown', 60)
+        self.last_whatsapp_sent = 0
+        self.proxy_url = self.cfg.get('proxy_server_url', 'http://localhost:8080')
+        self.whatsapp_sent_count = 0
+        
         print()
         print("Configuration:")
         print(f"  Source: {'ESP32-CAM' if self.cfg.get('use_esp32_cam') else 'Webcam'}")
         print(f"  Multi-stage: ENABLED (90% accuracy)")
         print(f"  Gemini AI: {'ENABLED' if self.gemini and self.gemini.enabled else 'DISABLED'}")
         print(f"  MQTT: {'ENABLED' if self.mqtt else 'DISABLED'}")
+        print(f"  WhatsApp Photo: {'ENABLED ✅' if self.whatsapp_enabled else 'DISABLED ❌'}")
+        if self.whatsapp_enabled:
+            print(f"    - Cooldown: {self.whatsapp_cooldown}s")
+            print(f"    - Proxy: {self.proxy_url}")
         print("="*80 + "\n")
     
     def load_config(self, p):
@@ -256,7 +277,10 @@ class UltimateDetector:
                 "topic_alert": "lab/zaks/alert", "topic_event": "lab/zaks/event"
             },
             "alert_cooldown": 5,
-            "detections_dir": "detections"
+            "detections_dir": "detections",
+            "whatsapp_enabled": True,
+            "whatsapp_cooldown": 60,
+            "proxy_server_url": "http://localhost:8080"
         }
         with open(p, 'w') as f:
             json.dump(cfg, f, indent=2)
@@ -295,6 +319,59 @@ class UltimateDetector:
             }), 1)
             print(f"📡 Alert: {level} conf={conf:.2f}")
         except: pass
+    
+    def _send_whatsapp_photo(self, frame, det):
+        """
+        Send fire detection photo to WhatsApp via proxy server
+        
+        Args:
+            frame: Current frame (numpy array)
+            det: Detection dictionary with bbox, confidence, etc.
+        """
+        try:
+            print("\n📱 Sending fire photo to WhatsApp...")
+            
+            # Extract camera IP from config
+            camera_ip = "unknown"
+            if self.cfg.get('use_esp32_cam'):
+                esp32_url = self.cfg.get('esp32_cam_url', '')
+                # Extract IP from URL like "http://10.75.111.108:81/stream"
+                import re
+                match = re.search(r'http://([^:]+)', esp32_url)
+                if match:
+                    camera_ip = match.group(1)
+            
+            # Prepare data
+            bbox = det['bbox']
+            confidence = det['final_conf']
+            gemini_score = det.get('gem_conf', 0)
+            gemini_verified = det.get('gem_ver', False)
+            
+            # Send via WhatsApp helper
+            success, message = send_fire_photo_to_whatsapp(
+                frame=frame,
+                confidence=confidence,
+                bbox=bbox,
+                camera_ip=camera_ip,
+                camera_id=self.client_id,
+                yolo_model=self.cfg.get('model_path', 'yolov8'),
+                gemini_score=gemini_score if gemini_verified else None,
+                gemini_verified=gemini_verified,
+                gemini_reason=None,
+                draw_bbox=True,
+                proxy_url=self.proxy_url
+            )
+            
+            if success:
+                self.last_whatsapp_sent = time.time()
+                self.whatsapp_sent_count += 1
+                print(f"   ✅ {message}")
+                print(f"   📊 Total WhatsApp alerts: {self.whatsapp_sent_count}")
+            else:
+                print(f"   ❌ {message}")
+                
+        except Exception as e:
+            print(f"   ❌ WhatsApp send error: {e}")
     
     # Verification stages
     def _verify_color(self, frame, bbox):
@@ -413,6 +490,12 @@ class UltimateDetector:
                     # MQTT alert
                     if self.mqtt:
                         self._pub_alert(final, lvl, bbox, det["gem_ver"])
+                    
+                    # WhatsApp Photo Alert
+                    if self.whatsapp_enabled and len(dets) == 1:  # Only send for first detection
+                        current_time = time.time()
+                        if (current_time - self.last_whatsapp_sent) >= self.whatsapp_cooldown:
+                            self._send_whatsapp_photo(frame, det)
                 else:
                     self.fp += 1
         
