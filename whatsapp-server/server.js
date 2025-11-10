@@ -1,0 +1,1314 @@
+/**
+ * WhatsApp Baileys Server for Fire Detection System
+ * Supports pairing code authentication & fire alerts
+ */
+
+import { config } from 'dotenv';
+import express from 'express';
+import cors from 'cors';
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  makeCacheableSignalKeyStore,
+  fetchLatestBaileysVersion,
+} from '@whiskeysockets/baileys';
+import { Boom } from '@hapi/boom';
+import P from 'pino';
+import qrcode from 'qrcode';
+import mqtt from 'mqtt';
+import twilio from 'twilio';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { promisify } from 'util';
+
+// For HTTP fetching (built-in in Node.js 18+)
+const fetch = globalThis.fetch || (await import('node-fetch')).default;
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Load environment variables from the same directory as this file
+config({ path: path.join(__dirname, '.env') });
+
+const app = express();
+
+// CORS Configuration
+const allowedOrigins = process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173'];
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  credentials: true
+}));
+app.use(express.json());
+
+// Global state
+let sock = null;
+let qrCodeData = null;
+let pairingCode = null;
+let authMethod = 'pairing'; // 'qr' or 'pairing'
+let connectionState = {
+  status: 'disconnected', // disconnected, connecting, syncing, connected, error
+  phone: null,
+  syncProgress: 0,
+  lastActivity: null,
+  authMethod: 'pairing',
+  qrCode: null,
+  pairingCode: null,
+  error: null,
+};
+let recipients = [];
+let emergencyCallNumbers = []; // Phone numbers for emergency voice calls
+let mqttClient = null;
+let lastSensorData = null; // Track latest sensor readings
+let lastAlertSent = 0; // Prevent spam alerts
+let lastVoiceCallTime = 0; // Prevent spam voice calls
+const ALERT_COOLDOWN = 60000; // 1 minute cooldown between alerts
+const VOICE_CALL_COOLDOWN = 120000; // 2 minutes cooldown between voice calls
+
+// Load recipients from file
+function loadRecipients() {
+  try {
+    const recipientsFile = path.join(__dirname, 'recipients.json');
+    if (fs.existsSync(recipientsFile)) {
+      const data = fs.readFileSync(recipientsFile, 'utf8');
+      recipients = JSON.parse(data);
+      console.log(`📋 Loaded ${recipients.length} recipients`);
+    }
+  } catch (err) {
+    console.error('Error loading recipients:', err.message);
+  }
+}
+
+// Save recipients to file
+function saveRecipients() {
+  try {
+    const recipientsFile = path.join(__dirname, 'recipients.json');
+    fs.writeFileSync(recipientsFile, JSON.stringify(recipients, null, 2));
+  } catch (err) {
+    console.error('Error saving recipients:', err.message);
+  }
+}
+
+// Load emergency call numbers from file
+function loadEmergencyCallNumbers() {
+  try {
+    const callNumbersFile = path.join(__dirname, 'emergency-call-numbers.json');
+    if (fs.existsSync(callNumbersFile)) {
+      const data = fs.readFileSync(callNumbersFile, 'utf8');
+      emergencyCallNumbers = JSON.parse(data);
+      console.log(`📞 Loaded ${emergencyCallNumbers.length} emergency call numbers`);
+    }
+  } catch (err) {
+    console.error('Error loading emergency call numbers:', err.message);
+  }
+}
+
+// Save emergency call numbers to file
+function saveEmergencyCallNumbers() {
+  try {
+    const callNumbersFile = path.join(__dirname, 'emergency-call-numbers.json');
+    fs.writeFileSync(callNumbersFile, JSON.stringify(emergencyCallNumbers, null, 2));
+  } catch (err) {
+    console.error('Error saving emergency call numbers:', err.message);
+  }
+}
+
+// Logger
+const logger = P({ level: process.env.LOG_LEVEL || 'silent' });
+
+// MQTT Configuration
+const MQTT_CONFIG = {
+  host: process.env.MQTT_HOST,
+  port: parseInt(process.env.MQTT_PORT || '1883'),
+  username: process.env.MQTT_USER,
+  password: process.env.MQTT_PASSWORD,
+  topic_event: process.env.MQTT_TOPIC_EVENT || 'lab/zaks/event',
+  topic_alert: process.env.MQTT_TOPIC_ALERT || 'lab/zaks/alert',
+  topic_log: process.env.MQTT_TOPIC_LOG || 'lab/zaks/log',
+  topic_status: process.env.MQTT_TOPIC_STATUS || 'lab/zaks/status',
+};
+
+// Validate required environment variables
+if (!MQTT_CONFIG.host || !MQTT_CONFIG.username || !MQTT_CONFIG.password) {
+  console.error('❌ ERROR: Missing required MQTT environment variables!');
+  console.error('Please create a .env file based on .env.example');
+  process.exit(1);
+}
+
+// Twilio Configuration
+const TWILIO_CONFIG = {
+  accountSid: process.env.TWILIO_ACCOUNT_SID,
+  authToken: process.env.TWILIO_AUTH_TOKEN,
+  phoneNumber: process.env.TWILIO_PHONE_NUMBER,
+  voiceUrl: process.env.TWILIO_VOICE_URL || 'https://demo.twilio.com/welcome/voice/',
+};
+
+// Initialize Twilio Client
+let twilioClient = null;
+let twilioEnabled = false;
+
+if (TWILIO_CONFIG.accountSid && TWILIO_CONFIG.authToken && TWILIO_CONFIG.phoneNumber) {
+  try {
+    twilioClient = twilio(TWILIO_CONFIG.accountSid, TWILIO_CONFIG.authToken);
+    twilioEnabled = true;
+    console.log('✅ Twilio Voice Call initialized');
+    console.log(`   Phone: ${TWILIO_CONFIG.phoneNumber}`);
+  } catch (err) {
+    console.error('⚠️  Twilio initialization failed:', err.message);
+    twilioEnabled = false;
+  }
+} else {
+  console.log('⚠️  Twilio Voice Call disabled (missing credentials in .env)');
+}
+
+// Initialize MQTT
+function initMQTT() {
+  mqttClient = mqtt.connect(`mqtt://${MQTT_CONFIG.host}:${MQTT_CONFIG.port}`, {
+    username: MQTT_CONFIG.username,
+    password: MQTT_CONFIG.password,
+    clientId: `whatsapp-server-${Date.now()}`,
+  });
+
+  mqttClient.on('connect', () => {
+    console.log('✅ MQTT Connected');
+    // Subscribe to all relevant topics
+    mqttClient.subscribe([
+      MQTT_CONFIG.topic_event,
+      MQTT_CONFIG.topic_alert,
+      MQTT_CONFIG.topic_log,
+      MQTT_CONFIG.topic_status,
+      'lab/zaks/fire_photo' // NEW: Subscribe to fire detection with photo
+    ], (err) => {
+      if (err) {
+        console.error('❌ Subscription error:', err);
+      } else {
+        console.log('📥 Subscribed to topics:');
+        console.log(`   - ${MQTT_CONFIG.topic_event} (events)`);
+        console.log(`   - ${MQTT_CONFIG.topic_alert} (fire alerts)`);
+        console.log(`   - ${MQTT_CONFIG.topic_log} (sensor telemetry)`);
+        console.log(`   - ${MQTT_CONFIG.topic_status} (device status)`);
+        console.log(`   - lab/zaks/fire_photo (fire detection photos)`);
+      }
+    });
+  });
+
+  mqttClient.on('message', async (topic, message) => {
+    try {
+      const data = JSON.parse(message.toString());
+      
+      // Handle fire detection with photo
+      if (topic === 'lab/zaks/fire_photo' && sock && connectionState.status === 'connected') {
+        await handleFireDetectionWithPhoto(data);
+        
+        // ALSO trigger emergency voice calls
+        if (twilioEnabled && emergencyCallNumbers.length > 0) {
+          await handleFireDetectionWithVoiceCall(data);
+        }
+      }
+      
+      // Handle fire alerts
+      if (topic === MQTT_CONFIG.topic_alert && sock && connectionState.status === 'connected') {
+        await handleFireAlert(data);
+      }
+      
+      // Handle sensor telemetry
+      if (topic === MQTT_CONFIG.topic_log) {
+        lastSensorData = data;
+        await handleSensorData(data);
+      }
+      
+      // Handle events
+      if (topic === MQTT_CONFIG.topic_event) {
+        await handleSensorEvent(data);
+      }
+      
+      // Handle status updates
+      if (topic === MQTT_CONFIG.topic_status) {
+        console.log('📊 Device status:', data.status);
+      }
+    } catch (err) {
+      console.error('MQTT message error:', err);
+    }
+  });
+
+  mqttClient.on('error', (err) => {
+    console.error('MQTT Error:', err);
+  });
+}
+
+// Handle Sensor Data (Telemetry)
+async function handleSensorData(sensorData) {
+  if (!sock || connectionState.status !== 'connected' || recipients.length === 0) {
+    return;
+  }
+
+  const { id, t, h, gasA, gasMv, gasD, flame, alarm, forceAlarm } = sensorData;
+  
+  // Check if alert conditions are met and cooldown passed
+  const now = Date.now();
+  if ((alarm || forceAlarm || flame || gasD) && (now - lastAlertSent) > ALERT_COOLDOWN) {
+    lastAlertSent = now;
+    
+    // Determine alert type
+    let alertType = '';
+    let alertEmoji = '';
+    if (flame) {
+      alertType = 'API TERDETEKSI';
+      alertEmoji = '🔥';
+    } else if (gasD || alarm) {
+      alertType = 'GAS BERBAHAYA';
+      alertEmoji = '☁️';
+    } else if (forceAlarm) {
+      alertType = 'ALARM MANUAL';
+      alertEmoji = '🚨';
+    }
+    
+    // Build alert message
+    let message = `*${alertEmoji} ${alertType} - PERINGATAN!*\n\n`;
+    message += `⚠️ *KONDISI BERBAHAYA TERDETEKSI*\n\n`;
+    message += `📊 *Data Sensor Saat Ini:*\n`;
+    message += `🌡️ Suhu: *${t}°C*\n`;
+    message += `💧 Kelembapan: *${h}%*\n`;
+    message += `☁️ Gas ADC: *${gasA}* (${gasMv}mV)\n`;
+    message += `🔥 Flame: *${flame ? 'TERDETEKSI ⚠️' : 'Normal ✓'}*\n`;
+    message += `💨 Gas Digital: *${gasD ? 'BAHAYA ⚠️' : 'Aman ✓'}*\n\n`;
+    message += `🆔 Device ID: \`${id}\`\n`;
+    message += `⏰ Waktu: ${new Date().toLocaleString('id-ID')}\n\n`;
+    message += `*⚠️ HARAP SEGERA PERIKSA LOKASI SENSOR!*`;
+
+    // Send to all recipients
+    for (const recipient of recipients) {
+      try {
+        const jid = recipient.phoneNumber.includes('@') ? recipient.phoneNumber : `${recipient.phoneNumber}@s.whatsapp.net`;
+        await sock.sendMessage(jid, { text: message });
+        console.log(`✅ Sensor alert sent to ${recipient.name || recipient.phoneNumber}`);
+      } catch (err) {
+        console.error(`❌ Failed to send sensor alert to ${recipient.phoneNumber}:`, err.message);
+      }
+    }
+  }
+}
+
+// Handle Sensor Events (flame_on, etc)
+async function handleSensorEvent(eventData) {
+  if (!sock || connectionState.status !== 'connected' || recipients.length === 0) {
+    return;
+  }
+
+  const { event, data } = eventData;
+  
+  // Only send critical events
+  if (event === 'flame_on' || event === 'gas_alert' || event === 'alarm_triggered') {
+    const now = Date.now();
+    if ((now - lastAlertSent) > ALERT_COOLDOWN) {
+      lastAlertSent = now;
+      
+      let message = `*🚨 EVENT KRITIS*\n\n`;
+      message += `📢 *Event:* ${event}\n`;
+      
+      if (lastSensorData) {
+        message += `\n📊 *Data Sensor Terkini:*\n`;
+        message += `🌡️ Suhu: ${lastSensorData.t}°C\n`;
+        message += `💧 Kelembapan: ${lastSensorData.h}%\n`;
+        message += `☁️ Gas: ${lastSensorData.gasA} ADC\n`;
+        message += `🔥 Flame: ${lastSensorData.flame ? 'Terdeteksi ⚠️' : 'Normal'}\n`;
+      }
+      
+      message += `\n⏰ ${new Date().toLocaleString('id-ID')}`;
+      message += `\n\n*⚠️ SEGERA CEK RUANGAN!*`;
+
+      for (const recipient of recipients) {
+        try {
+          const jid = recipient.phoneNumber.includes('@') ? recipient.phoneNumber : `${recipient.phoneNumber}@s.whatsapp.net`;
+          await sock.sendMessage(jid, { text: message });
+          console.log(`✅ Event alert sent to ${recipient.name || recipient.phoneNumber}`);
+        } catch (err) {
+          console.error(`❌ Failed to send event alert to ${recipient.phoneNumber}:`, err.message);
+        }
+      }
+    }
+  }
+}
+
+// Handle Fire Alert
+async function handleFireAlert(alertData) {
+  if (recipients.length === 0) {
+    console.log('⚠️  No recipients configured');
+    return;
+  }
+
+  const { alert, conf, level, bbox, gemini, ts, temperature, humidity, gas } = alertData;
+  
+  // Determine risk level
+  const riskStatus = level === 'CRITICAL' ? '🔴 BAHAYA!' : level === 'HIGH' ? '🟠 BERESIKO TINGGI' : '🟡 BERESIKO';
+  
+  // Build message
+  let message = `*🔥 DETEKSI KEBAKARAN ${riskStatus}*\n\n`;
+  message += `📊 *Data Sensor:*\n`;
+  message += `🌡️ Suhu: ${temperature || 'N/A'}°C\n`;
+  message += `💧 Kelembapan: ${humidity || 'N/A'}%\n`;
+  message += `☁️ Gas: ${gas || 'N/A'} ppm\n\n`;
+  message += `🎯 *Deteksi:*\n`;
+  message += `• Confidence: ${(conf * 100).toFixed(1)}%\n`;
+  message += `• Level: ${level}\n`;
+  message += `• ${gemini ? '✅ Verified by AI' : '⏳ Pending verification'}\n\n`;
+  message += `⏰ Waktu: ${new Date(ts * 1000).toLocaleString('id-ID')}\n\n`;
+  message += `⚠️ *SEGERA CEK RUANGAN!*`;
+
+  // Send to all recipients
+  for (const recipient of recipients) {
+    try {
+      // recipient is object {phoneNumber, name, id}
+      const phoneNumber = recipient.phoneNumber || recipient;
+      const jid = phoneNumber.includes('@') ? phoneNumber : `${phoneNumber}@s.whatsapp.net`;
+      
+      // Send message
+      await sock.sendMessage(jid, { text: message });
+      
+      const displayName = recipient.name || phoneNumber;
+      console.log(`✅ Fire alert sent to ${displayName}`);
+    } catch (err) {
+      const displayName = recipient.name || recipient.phoneNumber || recipient;
+      console.error(`❌ Failed to send to ${displayName}:`, err);
+    }
+  }
+}
+
+// Handle Fire Detection with Photo (NEW FEATURE!)
+async function handleFireDetectionWithPhoto(data) {
+  if (recipients.length === 0) {
+    console.log('⚠️  No recipients configured for fire photo alert');
+    return;
+  }
+
+  console.log('📸 Handling fire detection with photo...');
+  console.log('   Detection ID:', data.detection?.id);
+  console.log('   Snapshot data:', JSON.stringify(data.snapshot, null, 2));
+
+  const { detection, snapshot } = data;
+
+  // Check cooldown to prevent spam
+  const now = Date.now();
+  if ((now - lastAlertSent) < ALERT_COOLDOWN) {
+    console.log(`⏳ Cooldown active. Skipping alert (${Math.round((ALERT_COOLDOWN - (now - lastAlertSent)) / 1000)}s remaining)`);
+    return;
+  }
+  lastAlertSent = now;
+
+  // Build detailed alert message
+  const confidencePercent = (detection.confidence * 100).toFixed(1);
+  const geminiPercent = detection.geminiScore ? (detection.geminiScore * 100).toFixed(1) : 'N/A';
+  
+  let message = `*🔥 DETEKSI API DENGAN BUKTI FOTO!*\n\n`;
+  message += `⚠️ *PERINGATAN: API TERDETEKSI*\n\n`;
+  
+  message += `📊 *Tingkat Keyakinan:*\n`;
+  message += `🎯 YOLO Detection: *${confidencePercent}%*\n`;
+  if (detection.geminiVerified) {
+    message += `🤖 Gemini AI Verification: *${geminiPercent}%* ✅\n`;
+    if (detection.geminiReason) {
+      message += `💭 AI Analysis: _${detection.geminiReason}_\n`;
+    }
+  }
+  message += `\n`;
+
+  message += `📷 *Sumber:*\n`;
+  message += `📍 Camera: ${detection.cameraId}\n`;
+  message += `🌐 IP Address: ${detection.cameraIp}\n`;
+  message += `🤖 Model: ${detection.yoloModel}\n`;
+  message += `\n`;
+
+  message += `📐 *Lokasi Api di Frame:*\n`;
+  message += `• X: ${detection.bbox.x1.toFixed(0)} - ${detection.bbox.x2.toFixed(0)}\n`;
+  message += `• Y: ${detection.bbox.y1.toFixed(0)} - ${detection.bbox.y2.toFixed(0)}\n`;
+  message += `• Size: ${detection.bbox.width.toFixed(0)}×${detection.bbox.height.toFixed(0)}px\n`;
+  message += `\n`;
+
+  message += `⏰ *Waktu Deteksi:*\n`;
+  message += `${new Date(detection.timestamp).toLocaleString('id-ID', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  })}\n\n`;
+
+  message += `*⚠️ TINDAKAN YANG HARUS DILAKUKAN:*\n`;
+  message += `1️⃣ Periksa lokasi kamera SEGERA\n`;
+  message += `2️⃣ Pastikan tidak ada asap atau api\n`;
+  message += `3️⃣ Hubungi petugas keamanan jika perlu\n`;
+  message += `4️⃣ Evakuasi jika situasi berbahaya\n\n`;
+  
+  message += `🆔 Detection ID: \`${detection.id}\``;
+
+  // Send to all recipients
+  for (const recipient of recipients) {
+    try {
+      const jid = recipient.phoneNumber.includes('@') 
+        ? recipient.phoneNumber 
+        : `${recipient.phoneNumber}@s.whatsapp.net`;
+
+      // Try multiple path resolution strategies
+      let photoPath = null;
+      let photoBuffer = null;
+      
+      // Strategy 1: Try fullPath from MQTT (absolute path from proxy-server)
+      if (snapshot.fullPath) {
+        const fullPath = snapshot.fullPath.replace(/\//g, path.sep); // Normalize slashes
+        console.log(`   Trying fullPath: ${fullPath}`);
+        
+        if (fs.existsSync(fullPath)) {
+          photoPath = fullPath;
+          console.log(`   ✅ Found photo at fullPath`);
+        } else {
+          console.log(`   ❌ Photo not found at fullPath`);
+        }
+      }
+      
+      // Strategy 2: Try relative path from parent directory
+      if (!photoPath && snapshot.filename) {
+        const parentDir = path.resolve(__dirname, '..');
+        const relativePath = path.join(parentDir, 'proxy-server', 'uploads', 'fire-detections', snapshot.filename);
+        console.log(`   Trying relativePath: ${relativePath}`);
+        
+        if (fs.existsSync(relativePath)) {
+          photoPath = relativePath;
+          console.log(`   ✅ Found photo at relativePath`);
+        } else {
+          console.log(`   ❌ Photo not found at relativePath`);
+        }
+      }
+      
+      // Strategy 3: Fetch via HTTP from proxy server
+      if (!photoPath && snapshot.url) {
+        try {
+          console.log(`   Trying HTTP fetch: http://localhost:8080${snapshot.url}`);
+          const response = await fetch(`http://localhost:8080${snapshot.url}`);
+          
+          if (response.ok) {
+            photoBuffer = Buffer.from(await response.arrayBuffer());
+            console.log(`   ✅ Downloaded photo via HTTP (${photoBuffer.length} bytes)`);
+          } else {
+            console.log(`   ❌ HTTP fetch failed: ${response.status}`);
+          }
+        } catch (httpError) {
+          console.log(`   ❌ HTTP fetch error: ${httpError.message}`);
+        }
+      }
+
+      // Read photo buffer if we have a valid path
+      if (photoPath && !photoBuffer) {
+        try {
+          photoBuffer = fs.readFileSync(photoPath);
+          console.log(`   ✅ Read photo from disk (${photoBuffer.length} bytes)`);
+        } catch (readError) {
+          console.log(`   ❌ Failed to read photo: ${readError.message}`);
+          photoBuffer = null;
+        }
+      }
+
+      // Send message with photo if available
+      if (photoBuffer && photoBuffer.length > 0) {
+        console.log(`   📤 Sending photo to ${recipient.name || recipient.phoneNumber}...`);
+        
+        // Send image with caption
+        await sock.sendMessage(jid, {
+          image: photoBuffer,
+          caption: message,
+          mimetype: 'image/jpeg',
+        });
+        
+        console.log(`✅ Fire photo alert sent to ${recipient.name || recipient.phoneNumber}`);
+      } else {
+        // Fallback: send text only if photo not available
+        console.log(`   ⚠️ Photo not available, sending text only to ${recipient.name || recipient.phoneNumber}...`);
+        const textMessage = message + `\n\n⚠️ _Foto tidak tersedia pada saat pengiriman_`;
+        
+        await sock.sendMessage(jid, { text: textMessage });
+        console.log(`✅ Fire text alert sent to ${recipient.name || recipient.phoneNumber}`);
+      }
+    } catch (err) {
+      console.error(`❌ Failed to send fire photo alert to ${recipient.phoneNumber}:`, err.message);
+    }
+  }
+
+  console.log('✅ Fire detection photo alerts completed');
+}
+
+// Handle Fire Detection with Emergency Voice Call (NEW FEATURE!)
+async function handleFireDetectionWithVoiceCall(data) {
+  if (!twilioEnabled || !twilioClient) {
+    console.log('⚠️  Twilio not enabled - skipping voice calls');
+    return;
+  }
+
+  if (emergencyCallNumbers.length === 0) {
+    console.log('⚠️  No emergency call numbers configured');
+    return;
+  }
+
+  console.log('📞 Handling fire detection with emergency voice calls...');
+
+  const { detection } = data;
+
+  // Check cooldown to prevent spam
+  const now = Date.now();
+  if ((now - lastVoiceCallTime) < VOICE_CALL_COOLDOWN) {
+    console.log(`⏳ Voice call cooldown active. Skipping call (${Math.round((VOICE_CALL_COOLDOWN - (now - lastVoiceCallTime)) / 1000)}s remaining)`);
+    return;
+  }
+  lastVoiceCallTime = now;
+
+  // Build TwiML for voice message
+  const confidencePercent = (detection.confidence * 100).toFixed(0);
+  const location = detection.cameraId || 'Unknown location';
+  
+  // Create custom TwiML for fire alert message
+  const twimlMessage = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say voice="alice" language="en-US">Emergency Alert! Fire detected with ${confidencePercent} percent confidence at ${location}. Please check the location immediately. This is an automated emergency call from the Fire Detection System.</Say>
+  <Pause length="1"/>
+  <Say voice="alice" language="en-US">Repeating: Emergency! Fire detected at ${location}. Confidence level: ${confidencePercent} percent.</Say>
+</Response>`;
+
+  // Make calls to all emergency numbers
+  for (const callNumber of emergencyCallNumbers) {
+    try {
+      const toNumber = callNumber.phoneNumber.startsWith('+') 
+        ? callNumber.phoneNumber 
+        : `+${callNumber.phoneNumber}`;
+
+      console.log(`📞 Calling ${callNumber.name || toNumber}...`);
+
+      const call = await twilioClient.calls.create({
+        to: toNumber,
+        from: TWILIO_CONFIG.phoneNumber,
+        url: TWILIO_CONFIG.voiceUrl,
+        // Alternative: use TwiML directly
+        // twiml: twimlMessage,
+        statusCallback: `http://localhost:${process.env.WA_PORT || 3001}/api/twilio/call-status`,
+        statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
+      });
+
+      console.log(`✅ Emergency call initiated to ${callNumber.name || toNumber}`);
+      console.log(`   Call SID: ${call.sid}`);
+      console.log(`   Status: ${call.status}`);
+    } catch (err) {
+      console.error(`❌ Failed to call ${callNumber.phoneNumber}:`, err.message);
+    }
+  }
+
+  console.log('✅ Emergency voice calls completed');
+}
+
+// Send Safe Status
+async function sendSafeStatus(recipient) {
+  const message = `*✅ STATUS AMAN*\n\n`;
+  message += `Sistem fire detection aktif dan tidak mendeteksi ancaman.\n`;
+  message += `Semua sensor dalam kondisi normal.\n\n`;
+  message += `⏰ ${new Date().toLocaleString('id-ID')}`;
+
+  try {
+    const jid = recipient.includes('@') ? recipient : `${recipient}@s.whatsapp.net`;
+    await sock.sendMessage(jid, { text: message });
+    return true;
+  } catch (err) {
+    console.error('Failed to send safe status:', err);
+    return false;
+  }
+}
+
+// Connect to WhatsApp (supports both QR and Pairing)
+async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
+  console.log(`\n📞 connectToWhatsApp() called with:`);
+  console.log(`   Phone: ${phoneNumber}`);
+  console.log(`   Method: ${method}\n`);
+  
+  try {
+    connectionState.status = 'connecting';
+    connectionState.authMethod = method;
+    authMethod = method;
+    
+    // Multi-file auth state
+    const authDir = path.join(__dirname, 'auth_info');
+    if (!fs.existsSync(authDir)) {
+      fs.mkdirSync(authDir, { recursive: true });
+    }
+    
+    console.log(`📁 Auth directory: ${authDir}`);
+    
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    console.log(`✅ Auth state loaded`);
+    
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    console.log(`📦 Using Baileys version: ${version.join('.')}, Latest: ${isLatest}`);
+
+    // Create socket with proper configuration
+    sock = makeWASocket({
+      version,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, logger),
+      },
+      logger,
+      printQRInTerminal: false, // Never print QR to terminal
+      browser: ['Fire Detection System', 'Chrome', '110.0.0'],
+      defaultQueryTimeoutMs: undefined,
+      getMessage: async (key) => {
+        return { conversation: '' };
+      },
+    });
+    
+    console.log(`✅ Socket created`);
+
+    // Handle authentication based on method
+    if (!sock.authState.creds.registered) {
+      if (method === 'pairing' && phoneNumber) {
+        // Pairing Code Method
+        const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
+        connectionState.phone = cleanPhone;
+        
+        console.log(`\n${'='.repeat(70)}`);
+        console.log(`📱 PAIRING CODE MODE ACTIVATED`);
+        console.log(`${'='.repeat(70)}`);
+        console.log(`📞 Phone Number: +${cleanPhone}`);
+        console.log(`⏳ Initializing secure connection...\n`);
+        
+        // Aggressive retry mechanism
+        let attempts = 0;
+        const maxAttempts = 20;  // Increased from 10 to 20
+        let pairingInterval;
+        
+        const requestPairing = async () => {
+          attempts++;
+          console.log(`[Attempt ${attempts}/${maxAttempts}] Checking socket readiness...`);
+          
+          try {
+            // Check socket exists
+            if (!sock) {
+              throw new Error('Socket is null - connection failed');
+            }
+            
+            // Check if requestPairingCode method exists
+            if (typeof sock.requestPairingCode !== 'function') {
+              if (attempts < maxAttempts) {
+                console.log(`   ⏳ Socket not ready yet, waiting 1 second...`);
+                return; // Continue interval
+              } else {
+                throw new Error('Socket.requestPairingCode() not available after 20 seconds');
+              }
+            }
+            
+            // Method is available, try to request pairing code
+            console.log(`   ✅ Socket ready! Requesting pairing code...`);
+            clearInterval(pairingInterval); // Stop retry loop
+            
+            pairingCode = await sock.requestPairingCode(cleanPhone);
+            
+            if (!pairingCode) {
+              throw new Error('Pairing code returned empty');
+            }
+            
+            // Success! Display the code
+            console.log(`\n${'='.repeat(70)}`);
+            console.log(`✅ PAIRING CODE GENERATED SUCCESSFULLY!`);
+            console.log(`${'='.repeat(70)}`);
+            console.log(`\n� YOUR PAIRING CODE: *${pairingCode}*\n`);
+            console.log(`📱 Phone Number: +${cleanPhone}`);
+            console.log(`⏰ Code expires in: 60 seconds`);
+            console.log(`\n${'─'.repeat(70)}`);
+            console.log(`📋 HOW TO USE THIS CODE:\n`);
+            console.log(`   1️⃣  Open WhatsApp on your phone`);
+            console.log(`   2️⃣  Tap Menu (⋮) → Settings`);
+            console.log(`   3️⃣  Tap "Linked Devices"`);
+            console.log(`   4️⃣  Tap "Link a Device"`);
+            console.log(`   5️⃣  Tap "Link with phone number instead"`);
+            console.log(`   6️⃣  Enter this code: *${pairingCode}*`);
+            console.log(`   7️⃣  Wait for connection...\n`);
+            console.log(`${'─'.repeat(70)}`);
+            console.log(`⚠️  IMPORTANT:`);
+            console.log(`   • Don't share this code with anyone`);
+            console.log(`   • Code is valid for 1 minute only`);
+            console.log(`   • Make sure you have internet connection`);
+            console.log(`${'='.repeat(70)}\n`);
+            
+            connectionState.pairingCode = pairingCode;
+            connectionState.status = 'waiting_pairing';
+            
+          } catch (err) {
+            clearInterval(pairingInterval);
+            
+            console.error('\n' + '='.repeat(70));
+            console.error('❌ PAIRING CODE GENERATION FAILED');
+            console.error('='.repeat(70));
+            console.error(`Error Type: ${err.name}`);
+            console.error(`Error Message: ${err.message}`);
+            
+            if (err.stack) {
+              console.error(`\nDetailed Error:\n${err.stack.split('\n').slice(0, 5).join('\n')}`);
+            }
+            
+            console.error('\n📋 TROUBLESHOOTING STEPS:');
+            console.error('   1. Check phone number format: 628xxxxxxxxxx (no +, spaces, or dashes)');
+            console.error('   2. Delete old session: curl -X POST http://localhost:3001/api/whatsapp/delete-session');
+            console.error('   3. Restart server: Ctrl+C then start again');
+            console.error('   4. Check Baileys version compatibility');
+            console.error('   5. Try QR code method instead');
+            console.error('='.repeat(70) + '\n');
+            
+            connectionState.status = 'error';
+            connectionState.error = err.message;
+          }
+        };
+        
+        // Start retry loop - check every 1 second
+        console.log(`Starting pairing code request loop...\n`);
+        pairingInterval = setInterval(requestPairing, 1000);
+        
+        // Initial attempt after 2 seconds
+        setTimeout(requestPairing, 2000);
+        
+      } else if (method === 'qr') {
+        // QR Code Method
+        console.log('\n📱 QR CODE MODE');
+        console.log('Waiting for QR code generation...\n');
+      }
+    } else {
+      console.log('\n✅ Already registered! Connecting to existing session...\n');
+    }
+
+    // Save credentials on update
+    sock.ev.on('creds.update', saveCreds);
+
+    // Handle connection updates
+    sock.ev.on('connection.update', async (update) => {
+      try {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+          // Generate QR Code as Data URL
+          qrCodeData = await qrcode.toDataURL(qr);
+          connectionState.qrCode = qrCodeData;
+          console.log('📱 QR Code generated!');
+        }
+
+        if (connection === 'close') {
+          const shouldReconnect =
+            (lastDisconnect?.error instanceof Boom &&
+              lastDisconnect.error.output?.statusCode !== DisconnectReason.loggedOut);
+
+          const reason = lastDisconnect?.error?.output?.statusCode;
+          console.log(`Connection closed. Reason: ${reason}. Reconnecting: ${shouldReconnect}`);
+
+          if (shouldReconnect) {
+            connectionState.status = 'connecting';
+            setTimeout(() => connectToWhatsApp(connectionState.phone, authMethod), 5000);
+          } else {
+            connectionState.status = 'disconnected';
+            connectionState.error = null;
+            pairingCode = null;
+            qrCodeData = null;
+          }
+        } else if (connection === 'connecting') {
+          connectionState.status = 'connecting';
+          console.log('🔄 Connecting to WhatsApp...');
+        } else if (connection === 'open') {
+          console.log('\n' + '='.repeat(60));
+          console.log('✅ WhatsApp Connected Successfully!');
+          console.log('🎉 Ready to send fire alerts');
+          console.log('='.repeat(60) + '\n');
+          
+          connectionState.status = 'connected';
+          connectionState.lastActivity = Date.now();
+          connectionState.error = null;
+          
+          // Clear auth data
+          pairingCode = null;
+          qrCodeData = null;
+          connectionState.pairingCode = null;
+          connectionState.qrCode = null;
+        }
+      } catch (err) {
+        console.error('❌ Error in connection.update handler:', err);
+      }
+    });
+
+    // Handle message sync
+    sock.ev.on('messaging-history.set', ({ messages, chats, contacts, isLatest }) => {
+      try {
+        console.log(`📥 Syncing... Messages: ${messages.length}, Chats: ${chats.length}`);
+        connectionState.status = 'syncing';
+        connectionState.syncProgress = isLatest ? 100 : 50;
+      } catch (err) {
+        console.error('❌ Error in messaging-history.set handler:', err);
+      }
+    });
+
+    // Handle messages
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      try {
+        if (type === 'notify') {
+          for (const msg of messages) {
+            if (!msg.key.fromMe && msg.message) {
+              console.log('📨 Message received:', msg.key.remoteJid);
+            }
+          }
+        }
+      } catch (err) {
+        console.error('❌ Error in messages.upsert handler:', err);
+      }
+    });
+
+    return { success: true };
+  } catch (err) {
+    console.error('❌ Connection error:', err);
+    connectionState.status = 'error';
+    return { success: false, error: err.message };
+  }
+}
+
+// Disconnect WhatsApp
+async function disconnectWhatsApp() {
+  if (sock) {
+    try {
+      await sock.logout();
+      sock = null;
+      connectionState.status = 'disconnected';
+      connectionState.phone = null;
+      pairingCode = null;
+      qrCodeData = null;
+      console.log('✅ WhatsApp Disconnected');
+      return { success: true };
+    } catch (err) {
+      console.error('❌ Disconnect error:', err);
+      return { success: false, error: err.message };
+    }
+  }
+  return { success: true };
+}
+
+// Delete session
+async function deleteSession() {
+  // First disconnect if connected
+  if (sock) {
+    try {
+      await sock.logout();
+    } catch (err) {
+      console.error('Logout error:', err.message);
+    }
+    sock = null;
+  }
+  
+  const authDir = path.join(__dirname, 'auth_info');
+  if (fs.existsSync(authDir)) {
+    fs.rmSync(authDir, { recursive: true, force: true });
+    console.log('🗑️ Session deleted');
+  }
+  
+  sock = null;
+  connectionState = {
+    status: 'disconnected',
+    phone: null,
+    syncProgress: 0,
+    lastActivity: null,
+    authMethod: 'pairing',
+    pairingCode: null,
+    qrCode: null,
+    error: null,
+  };
+  authMethod = 'pairing';
+  pairingCode = null;
+  qrCodeData = null;
+  recipients = [];
+}
+
+// ==================== API ROUTES ====================
+
+// Get connection status
+app.get('/api/whatsapp/status', (req, res) => {
+  const hasSession = fs.existsSync(path.join(__dirname, 'auth_info'));
+  res.json({
+    ...connectionState,
+    pairingCode: pairingCode,
+    qrCode: qrCodeData,
+    hasSession: hasSession,
+    connected: connectionState.status === 'connected',
+    recipientCount: recipients.length,
+  });
+});
+
+// Start WhatsApp connection
+app.post('/api/whatsapp/start', async (req, res) => {
+  try {
+    console.log('📞 API /start called with body:', req.body);
+    const { phoneNumber, method = 'pairing' } = req.body;
+
+    // Validate based on method
+    if (method === 'pairing' && !phoneNumber) {
+      return res.status(400).json({ error: 'Phone number required for pairing code method' });
+    }
+
+    const result = await connectToWhatsApp(phoneNumber, method);
+    console.log('✅ connectToWhatsApp result:', result);
+    res.json(result);
+  } catch (err) {
+    console.error('❌ Error in /start endpoint:', err);
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
+// Connect endpoint (alias for start)
+app.post('/api/whatsapp/connect', async (req, res) => {
+  try {
+    console.log('📞 API /connect called with body:', req.body);
+    const { phoneNumber, method = 'pairing' } = req.body;
+
+    // Validate based on method
+    if (method === 'pairing' && !phoneNumber) {
+      return res.status(400).json({ error: 'Phone number required for pairing code method' });
+    }
+
+    const result = await connectToWhatsApp(phoneNumber, method);
+    console.log('✅ connectToWhatsApp result:', result);
+    res.json(result);
+  } catch (err) {
+    console.error('❌ Error in /connect endpoint:', err);
+    res.status(500).json({ error: err.message, stack: err.stack });
+  }
+});
+
+// Stop WhatsApp connection
+app.post('/api/whatsapp/stop', async (req, res) => {
+  const result = await disconnectWhatsApp();
+  res.json(result);
+});
+
+// Delete session
+app.post('/api/whatsapp/delete-session', async (req, res) => {
+  await deleteSession();
+  res.json({ success: true, message: 'Session deleted successfully' });
+});
+
+// Get recipients
+app.get('/api/whatsapp/recipients', (req, res) => {
+  res.json({ recipients });
+});
+
+// Add recipient
+app.post('/api/whatsapp/recipients', (req, res) => {
+  const { phoneNumber, name } = req.body;
+
+  if (!phoneNumber) {
+    return res.status(400).json({ error: 'Phone number required' });
+  }
+
+  const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
+  
+  // Check if already exists
+  const exists = recipients.find(r => r.phoneNumber === cleanPhone);
+  if (exists) {
+    return res.status(400).json({ error: 'Phone number already added' });
+  }
+
+  const recipient = {
+    id: Date.now().toString(),
+    phoneNumber: cleanPhone,
+    name: name || cleanPhone,
+    addedAt: Date.now(),
+  };
+
+  recipients.push(recipient);
+  saveRecipients();
+  res.json({ success: true, recipient });
+});
+
+// Remove recipient
+app.delete('/api/whatsapp/recipients/:id', (req, res) => {
+  const { id } = req.params;
+  const initialLength = recipients.length;
+  recipients = recipients.filter((r) => r.id !== id);
+  
+  if (recipients.length < initialLength) {
+    saveRecipients();
+    res.json({ success: true, message: 'Recipient removed' });
+  } else {
+    res.status(404).json({ error: 'Recipient not found' });
+  }
+});
+
+// Test send message
+app.post('/api/whatsapp/test-send', async (req, res) => {
+  const { recipient } = req.body;
+
+  if (!sock || connectionState.status !== 'connected') {
+    return res.status(400).json({ error: 'WhatsApp not connected' });
+  }
+
+  const success = await sendSafeStatus(recipient);
+  res.json({ success });
+});
+
+// Get latest sensor data
+app.get('/api/whatsapp/sensor-status', (req, res) => {
+  if (!lastSensorData) {
+    return res.json({ 
+      success: false, 
+      message: 'No sensor data available yet' 
+    });
+  }
+  
+  res.json({ 
+    success: true, 
+    data: lastSensorData,
+    timestamp: new Date(),
+    mqttConnected: mqttClient?.connected || false,
+    whatsappConnected: connectionState.status === 'connected'
+  });
+});
+
+// ==================== TWILIO VOICE CALL ENDPOINTS ====================
+
+// Get emergency call numbers
+app.get('/api/voice-call/numbers', (req, res) => {
+  res.json({ 
+    success: true,
+    numbers: emergencyCallNumbers,
+    twilioEnabled,
+    cooldown: VOICE_CALL_COOLDOWN / 1000
+  });
+});
+
+// Add emergency call number
+app.post('/api/voice-call/numbers', (req, res) => {
+  const { phoneNumber, name } = req.body;
+
+  if (!phoneNumber) {
+    return res.status(400).json({ error: 'Phone number required' });
+  }
+
+  if (!twilioEnabled) {
+    return res.status(400).json({ error: 'Twilio not configured. Please add credentials to .env file' });
+  }
+
+  // Clean and validate phone number (should include country code)
+  let cleanPhone = phoneNumber.replace(/[^0-9+]/g, '');
+  
+  // Add + if not present and starts with number
+  if (!cleanPhone.startsWith('+')) {
+    cleanPhone = '+' + cleanPhone;
+  }
+  
+  // Check if already exists
+  const exists = emergencyCallNumbers.find(n => n.phoneNumber === cleanPhone);
+  if (exists) {
+    return res.status(400).json({ error: 'Phone number already added' });
+  }
+
+  const callNumber = {
+    id: Date.now().toString(),
+    phoneNumber: cleanPhone,
+    name: name || cleanPhone,
+    addedAt: Date.now(),
+  };
+
+  emergencyCallNumbers.push(callNumber);
+  saveEmergencyCallNumbers();
+  
+  console.log(`📞 Added emergency call number: ${callNumber.name} (${callNumber.phoneNumber})`);
+  
+  res.json({ success: true, number: callNumber });
+});
+
+// Remove emergency call number
+app.delete('/api/voice-call/numbers/:id', (req, res) => {
+  const { id } = req.params;
+  const initialLength = emergencyCallNumbers.length;
+  emergencyCallNumbers = emergencyCallNumbers.filter((n) => n.id !== id);
+  
+  if (emergencyCallNumbers.length < initialLength) {
+    saveEmergencyCallNumbers();
+    console.log(`📞 Removed emergency call number: ${id}`);
+    res.json({ success: true, message: 'Emergency call number removed' });
+  } else {
+    res.status(404).json({ error: 'Number not found' });
+  }
+});
+
+// Test emergency call
+app.post('/api/voice-call/test', async (req, res) => {
+  const { phoneNumber } = req.body;
+
+  if (!twilioEnabled || !twilioClient) {
+    return res.status(400).json({ error: 'Twilio not enabled' });
+  }
+
+  if (!phoneNumber) {
+    return res.status(400).json({ error: 'Phone number required' });
+  }
+
+  try {
+    const toNumber = phoneNumber.startsWith('+') ? phoneNumber : `+${phoneNumber}`;
+
+    const call = await twilioClient.calls.create({
+      to: toNumber,
+      from: TWILIO_CONFIG.phoneNumber,
+      url: TWILIO_CONFIG.voiceUrl,
+      statusCallback: `http://localhost:${process.env.WA_PORT || 3001}/api/twilio/call-status`,
+    });
+
+    console.log(`📞 Test call initiated to ${toNumber}`);
+    console.log(`   Call SID: ${call.sid}`);
+
+    res.json({ 
+      success: true, 
+      callSid: call.sid,
+      status: call.status,
+      to: toNumber,
+      from: TWILIO_CONFIG.phoneNumber
+    });
+  } catch (err) {
+    console.error('❌ Test call failed:', err);
+    res.status(500).json({ 
+      success: false, 
+      error: err.message,
+      code: err.code
+    });
+  }
+});
+
+// Twilio webhook for call status updates
+app.post('/api/twilio/call-status', (req, res) => {
+  const { CallSid, CallStatus, To, From } = req.body;
+  
+  console.log(`📞 Call Status Update:`);
+  console.log(`   SID: ${CallSid}`);
+  console.log(`   Status: ${CallStatus}`);
+  console.log(`   To: ${To}`);
+  console.log(`   From: ${From}`);
+  
+  res.sendStatus(200);
+});
+
+// Get Twilio configuration status
+app.get('/api/voice-call/config', (req, res) => {
+  res.json({
+    enabled: twilioEnabled,
+    configured: !!(TWILIO_CONFIG.accountSid && TWILIO_CONFIG.authToken && TWILIO_CONFIG.phoneNumber),
+    phoneNumber: twilioEnabled ? TWILIO_CONFIG.phoneNumber : null,
+    voiceUrl: TWILIO_CONFIG.voiceUrl,
+    emergencyNumbersCount: emergencyCallNumbers.length
+  });
+});
+
+// Send current sensor status to specific recipient
+app.post('/api/whatsapp/send-sensor-status', async (req, res) => {
+  const { recipient } = req.body;
+
+  if (!sock || connectionState.status !== 'connected') {
+    return res.status(400).json({ error: 'WhatsApp not connected' });
+  }
+
+  if (!recipient) {
+    return res.status(400).json({ error: 'Recipient required' });
+  }
+
+  if (!lastSensorData) {
+    return res.status(400).json({ error: 'No sensor data available' });
+  }
+
+  try {
+    const { id, t, h, gasA, gasMv, gasD, flame, alarm } = lastSensorData;
+    
+    let message = `*📊 STATUS SENSOR TERKINI*\n\n`;
+    message += `🆔 Device: \`${id}\`\n\n`;
+    message += `*Pembacaan Sensor:*\n`;
+    message += `🌡️ Suhu: *${t}°C*\n`;
+    message += `💧 Kelembapan: *${h}%*\n`;
+    message += `☁️ Gas ADC: *${gasA}* (${gasMv}mV)\n`;
+    message += `🔥 Flame: *${flame ? 'Terdeteksi ⚠️' : 'Normal ✓'}*\n`;
+    message += `💨 Gas Digital: *${gasD ? 'Bahaya ⚠️' : 'Aman ✓'}*\n`;
+    message += `🚨 Alarm: *${alarm ? 'AKTIF ⚠️' : 'Tidak Aktif ✓'}*\n\n`;
+    
+    // Status keseluruhan
+    if (flame || gasD || alarm) {
+      message += `⚠️ *STATUS: PERINGATAN*\n`;
+    } else {
+      message += `✅ *STATUS: AMAN*\n`;
+    }
+    
+    message += `\n⏰ ${new Date().toLocaleString('id-ID')}`;
+
+    const jid = recipient.includes('@') ? recipient : `${recipient}@s.whatsapp.net`;
+    await sock.sendMessage(jid, { text: message });
+    
+    res.json({ success: true, message: 'Sensor status sent successfully' });
+  } catch (err) {
+    console.error('Failed to send sensor status:', err);
+    res.status(500).json({ error: 'Failed to send message', details: err.message });
+  }
+});
+
+// ==================== START SERVER ====================
+
+const PORT = process.env.WA_PORT || 3001;
+
+app.listen(PORT, () => {
+  console.log(`\n${'='.repeat(60)}`);
+  console.log(`🚀 WhatsApp Baileys Server`);
+  console.log(`📡 Running on http://localhost:${PORT}`);
+  console.log(`${'='.repeat(60)}\n`);
+  
+  // Load saved recipients
+  loadRecipients();
+  
+  // Load emergency call numbers
+  loadEmergencyCallNumbers();
+  
+  // Initialize MQTT
+  initMQTT();
+  
+  console.log('💡 To connect WhatsApp:');
+  console.log('   1. Open dashboard at http://localhost:5173');
+  console.log('   2. Go to WhatsApp Settings');
+  console.log('   3. Enter your phone number');
+  console.log('   4. Click "Generate Pairing Code"');
+  console.log('   5. Enter the code in WhatsApp app\n');
+});
+
+// Graceful shutdown
+process.on('SIGINT', async () => {
+  console.log('\n⚠️  SIGINT received - shutting down gracefully...');
+  console.log('Call stack:', new Error().stack);
+  await disconnectWhatsApp();
+  if (mqttClient) mqttClient.end();
+  process.exit(0);
+});
+
+// Global error handlers
+process.on('uncaughtException', (err) => {
+  console.error('\n' + '='.repeat(70));
+  console.error('💥 UNCAUGHT EXCEPTION');
+  console.error('='.repeat(70));
+  console.error('Error:', err.message);
+  console.error('Stack:', err.stack);
+  console.error('='.repeat(70) + '\n');
+  // Don't exit - keep server running
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('\n' + '='.repeat(70));
+  console.error('💥 UNHANDLED PROMISE REJECTION');
+  console.error('='.repeat(70));
+  console.error('Reason:', reason);
+  console.error('Promise:', promise);
+  console.error('='.repeat(70) + '\n');
+  // Don't exit - keep server running
+});
