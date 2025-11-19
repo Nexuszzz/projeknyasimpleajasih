@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Flame, Sun, Moon, RefreshCw, Clock, BellOff, Bell, Settings, Gauge, MessageSquare, Video } from 'lucide-react'
+import { Flame, Sun, Moon, RefreshCw, Clock, BellOff, Bell, Settings, Gauge, MessageSquare, Video, Zap } from 'lucide-react'
 import { format } from 'date-fns'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ConnectionBadge } from './ConnectionBadge'
@@ -98,6 +98,18 @@ export function Header({}: HeaderProps) {
               >
                 <MessageSquare className="h-4 w-4" />
                 <span>WhatsApp</span>
+              </button>
+              
+              <button
+                onClick={() => navigate('/whatsappv2')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-all ${
+                  currentPath === '/whatsappv2'
+                    ? 'bg-gradient-to-r from-purple-500 to-indigo-600 text-white shadow-lg shadow-purple-500/30'
+                    : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'
+                }`}
+              >
+                <Zap className="h-4 w-4" />
+                <span>WhatsApp V2</span>
               </button>
             </nav>
           </div>

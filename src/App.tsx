@@ -3,6 +3,7 @@ import { Header } from './components/Header'
 import Dashboard from './pages/Dashboard'
 import LiveStream from './pages/LiveStream'
 import WhatsApp from './pages/WhatsApp'
+import WhatsAppV2 from './pages/WhatsAppV2'
 import { useMqttClient } from './hooks/useMqttClient'
 
 function App() {
@@ -17,6 +18,7 @@ function App() {
         <Route path="/" element={<Dashboard />} />
         <Route path="/live-stream" element={<LiveStream />} />
         <Route path="/whatsapp" element={<WhatsApp />} />
+        <Route path="/whatsappv2" element={<WhatsAppV2 />} />
       </Routes>
 
       {/* Footer */}

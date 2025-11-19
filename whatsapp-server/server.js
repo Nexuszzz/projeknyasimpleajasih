@@ -639,11 +639,41 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
     
     // Multi-file auth state
     const authDir = path.join(__dirname, 'auth_info');
-    if (!fs.existsSync(authDir)) {
-      fs.mkdirSync(authDir, { recursive: true });
+    const hasSession = fs.existsSync(authDir);
+    
+    // Validate existing session before connecting
+    if (hasSession) {
+      console.log('📁 Existing session detected - validating...');
+      
+      const credsFile = path.join(authDir, 'creds.json');
+      if (!fs.existsSync(credsFile)) {
+        console.log('   ❌ creds.json missing - session invalid');
+        console.log('   🗑️  Auto-deleting invalid session...\n');
+        await deleteSession();
+      } else {
+        try {
+          const credsData = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+          if (!credsData.me || !credsData.me.id) {
+            console.log('   ❌ Session data incomplete/corrupted');
+            console.log('   🗑️  Auto-deleting corrupted session...\n');
+            await deleteSession();
+          } else {
+            console.log('   ✅ Session file validated');
+            console.log(`   📱 Previous phone: ${credsData.me.id.split(':')[0]}\n`);
+          }
+        } catch (err) {
+          console.log('   ❌ Cannot read/parse session file:', err.message);
+          console.log('   🗑️  Auto-deleting corrupted session...\n');
+          await deleteSession();
+        }
+      }
     }
     
-    console.log(`📁 Auth directory: ${authDir}`);
+    // Create auth directory if doesn't exist
+    if (!fs.existsSync(authDir)) {
+      fs.mkdirSync(authDir, { recursive: true });
+      console.log(`📁 Created auth directory: ${authDir}\n`);
+    }
     
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
     console.log(`✅ Auth state loaded`);
@@ -671,6 +701,8 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
 
     // Handle authentication based on method
     if (!sock.authState.creds.registered) {
+      console.log('📋 Device not registered yet, starting authentication...');
+      
       if (method === 'pairing' && phoneNumber) {
         // Pairing Code Method
         const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
@@ -684,7 +716,7 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
         
         // Aggressive retry mechanism
         let attempts = 0;
-        const maxAttempts = 20;  // Increased from 10 to 20
+        const maxAttempts = 20;
         let pairingInterval;
         
         const requestPairing = async () => {
@@ -721,7 +753,7 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
             console.log(`\n${'='.repeat(70)}`);
             console.log(`✅ PAIRING CODE GENERATED SUCCESSFULLY!`);
             console.log(`${'='.repeat(70)}`);
-            console.log(`\n� YOUR PAIRING CODE: *${pairingCode}*\n`);
+            console.log(`\n🔑 YOUR PAIRING CODE: *${pairingCode}*\n`);
             console.log(`📱 Phone Number: +${cleanPhone}`);
             console.log(`⏰ Code expires in: 60 seconds`);
             console.log(`\n${'─'.repeat(70)}`);
@@ -778,11 +810,15 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
         
       } else if (method === 'qr') {
         // QR Code Method
-        console.log('\n📱 QR CODE MODE');
-        console.log('Waiting for QR code generation...\n');
+        console.log('\n📱 QR CODE MODE ACTIVATED');
+        console.log('⏳ Waiting for QR code generation...');
+        console.log('   QR code will appear in the next connection.update event\n');
+        connectionState.status = 'waiting_qr';
       }
     } else {
-      console.log('\n✅ Already registered! Connecting to existing session...\n');
+      console.log('\n✅ Device already registered!');
+      console.log('   Connecting to existing session...\n');
+      connectionState.status = 'connecting';
     }
 
     // Save credentials on update
@@ -798,24 +834,109 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
           qrCodeData = await qrcode.toDataURL(qr);
           connectionState.qrCode = qrCodeData;
           console.log('📱 QR Code generated!');
+          console.log('   Scan this QR code in WhatsApp app');
         }
 
         if (connection === 'close') {
-          const shouldReconnect =
-            (lastDisconnect?.error instanceof Boom &&
-              lastDisconnect.error.output?.statusCode !== DisconnectReason.loggedOut);
-
-          const reason = lastDisconnect?.error?.output?.statusCode;
-          console.log(`Connection closed. Reason: ${reason}. Reconnecting: ${shouldReconnect}`);
-
-          if (shouldReconnect) {
-            connectionState.status = 'connecting';
-            setTimeout(() => connectToWhatsApp(connectionState.phone, authMethod), 5000);
-          } else {
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          const reason = statusCode;
+          
+          console.log(`\n⚠️  Connection closed!`);
+          console.log(`   Status Code: ${statusCode}`);
+          console.log(`   Reason: ${getDisconnectReasonText(statusCode)}`);
+          
+          // Check if it's a logout or session invalid
+          const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+          const isSessionInvalid = statusCode === DisconnectReason.connectionClosed ||
+                                    statusCode === DisconnectReason.badSession ||
+                                    statusCode === DisconnectReason.connectionLost;
+          
+          if (isLoggedOut) {
+            // User explicitly logged out OR WhatsApp auto-kicked us
+            console.log('🔴 Logged out (possibly auto-kicked by WhatsApp)');
+            console.log('   This can happen if:');
+            console.log('   1. Session credentials became invalid');
+            console.log('   2. WhatsApp detected suspicious activity');
+            console.log('   3. Too many connection attempts');
+            console.log('   4. Multi-device limit reached\n');
+            console.log('   💡 SOLUTION: Delete session and connect fresh with new pairing code\n');
+            
+            // CRITICAL: Close socket first to prevent reconnection attempts
+            if (sock) {
+              try {
+                sock.end();
+              } catch (e) {
+                console.log('   Socket already closed');
+              }
+              sock = null;
+            }
+            
+            // Auto-delete invalid session
+            console.log('🗑️  Auto-deleting invalid session...');
+            await deleteSession();
+            
+            // Reset all state
             connectionState.status = 'disconnected';
-            connectionState.error = null;
+            connectionState.error = 'Session invalid. Please reconnect with fresh pairing code.';
+            connectionState.phone = null;
             pairingCode = null;
             qrCodeData = null;
+            connectionState.pairingCode = null;
+            connectionState.qrCode = null;
+            
+            console.log('   ✅ Session cleaned - ready for fresh connection\n');
+          } else if (isSessionInvalid) {
+            // Session is invalid - clean up and allow new connection
+            console.log('🔴 Session invalid - cleaning up for fresh connection');
+            
+            // Close socket
+            if (sock) {
+              try {
+                sock.end();
+              } catch (e) {
+                console.log('   Socket already closed');
+              }
+              sock = null;
+            }
+            
+            // Auto-delete invalid session
+            console.log('🗑️  Auto-deleting invalid session...');
+            await deleteSession();
+            
+            connectionState.status = 'disconnected';
+            connectionState.error = 'Session invalid. Please reconnect.';
+            pairingCode = null;
+            qrCodeData = null;
+            connectionState.pairingCode = null;
+            connectionState.qrCode = null;
+            
+            console.log('   ✅ Session cleanup complete - ready for new connection\n');
+          } else {
+            // Temporary disconnect - try to reconnect ONLY if not manually disconnected
+            const shouldReconnect = lastDisconnect?.error instanceof Boom;
+            console.log(`   Should reconnect: ${shouldReconnect}`);
+            
+            if (shouldReconnect && connectionState.status !== 'disconnected') {
+              console.log('🔄 Attempting to reconnect in 5 seconds...');
+              connectionState.status = 'connecting';
+              setTimeout(() => {
+                // Double-check state hasn't changed
+                if (sock && (connectionState.phone || authMethod === 'qr')) {
+                  connectToWhatsApp(connectionState.phone, authMethod);
+                } else {
+                  console.log('   ⏭️  Reconnect cancelled - socket or state changed');
+                }
+              }, 5000);
+            } else {
+              connectionState.status = 'disconnected';
+              connectionState.error = 'Connection failed';
+              if (sock) {
+                try {
+                  sock.end();
+                } catch (e) {}
+                sock = null;
+              }
+            }
           }
         } else if (connection === 'connecting') {
           connectionState.status = 'connecting';
@@ -830,7 +951,7 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
           connectionState.lastActivity = Date.now();
           connectionState.error = null;
           
-          // Clear auth data
+          // Clear auth data after successful connection
           pairingCode = null;
           qrCodeData = null;
           connectionState.pairingCode = null;
@@ -838,6 +959,8 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
         }
       } catch (err) {
         console.error('❌ Error in connection.update handler:', err);
+        connectionState.status = 'error';
+        connectionState.error = err.message;
       }
     });
 
@@ -877,57 +1000,157 @@ async function connectToWhatsApp(phoneNumber = null, method = 'pairing') {
 
 // Disconnect WhatsApp
 async function disconnectWhatsApp() {
-  if (sock) {
-    try {
-      await sock.logout();
+  console.log('\n🔌 Disconnecting WhatsApp...');
+  
+  try {
+    if (sock) {
+      // Try to send logout signal first
+      try {
+        console.log('   Sending logout signal...');
+        await sock.logout();
+        console.log('   ✅ Logout signal sent');
+      } catch (err) {
+        console.log('   ⚠️  Logout signal failed (continuing cleanup):', err.message);
+        // Continue with cleanup even if logout fails
+      }
+      
+      // Always close socket connection
+      try {
+        console.log('   Closing socket connection...');
+        sock.end();
+        console.log('   ✅ Socket closed');
+      } catch (err) {
+        console.log('   ⚠️  Socket close failed:', err.message);
+      }
+      
+      // Clear socket reference
       sock = null;
-      connectionState.status = 'disconnected';
-      connectionState.phone = null;
-      pairingCode = null;
-      qrCodeData = null;
-      console.log('✅ WhatsApp Disconnected');
-      return { success: true };
-    } catch (err) {
-      console.error('❌ Disconnect error:', err);
-      return { success: false, error: err.message };
+    } else {
+      console.log('   ℹ️  No active socket to disconnect');
     }
+    
+    // Reset ALL connection state variables
+    console.log('   Resetting connection state...');
+    connectionState.status = 'disconnected';
+    connectionState.phone = null;
+    connectionState.error = null;
+    connectionState.lastActivity = null;
+    pairingCode = null;
+    qrCodeData = null;
+    connectionState.pairingCode = null;
+    connectionState.qrCode = null;
+    
+    console.log('✅ WhatsApp disconnected successfully\n');
+    return { success: true };
+  } catch (err) {
+    console.error('❌ Error during disconnect:', err);
+    // Force cleanup even on error
+    sock = null;
+    connectionState.status = 'disconnected';
+    return { success: false, error: err.message };
   }
-  return { success: true };
+}
+
+// Helper function to get disconnect reason text
+function getDisconnectReasonText(code) {
+  const reasons = {
+    [DisconnectReason.connectionClosed]: 'Connection Closed',
+    [DisconnectReason.connectionLost]: 'Connection Lost',
+    [DisconnectReason.connectionReplaced]: 'Connection Replaced (logged in elsewhere)',
+    [DisconnectReason.timedOut]: 'Connection Timed Out',
+    [DisconnectReason.loggedOut]: 'Logged Out',
+    [DisconnectReason.badSession]: 'Bad Session File',
+    [DisconnectReason.restartRequired]: 'Restart Required',
+    [DisconnectReason.multideviceMismatch]: 'Multi-device Mismatch'
+  };
+  return reasons[code] || `Unknown (${code})`;
 }
 
 // Delete session
 async function deleteSession() {
-  // First disconnect if connected
-  if (sock) {
-    try {
-      await sock.logout();
-    } catch (err) {
-      console.error('Logout error:', err.message);
+  console.log('\n🗑️  Deleting WhatsApp session...');
+  
+  try {
+    // STEP 1: Close socket connection FIRST (most critical!)
+    if (sock) {
+      console.log('   [1/4] Closing socket connection...');
+      try {
+        // Try graceful logout first
+        await sock.logout().catch(() => {
+          console.log('      Logout signal failed (socket may be dead)');
+        });
+        
+        // Force close socket
+        sock.end();
+        console.log('      ✅ Socket closed');
+      } catch (err) {
+        console.log('      ⚠️  Socket close error:', err.message);
+      }
+      sock = null;
+    } else {
+      console.log('   [1/4] No active socket');
     }
+    
+    // STEP 2: Delete auth directory
+    const authDir = path.join(__dirname, 'auth_info');
+    console.log('   [2/4] Deleting auth_info directory...');
+    if (fs.existsSync(authDir)) {
+      try {
+        fs.rmSync(authDir, { recursive: true, force: true });
+        console.log('      ✅ Auth directory deleted');
+      } catch (err) {
+        console.error('      ❌ Error deleting auth directory:', err.message);
+        throw err; // Rethrow if directory deletion fails
+      }
+    } else {
+      console.log('      ℹ️  No auth directory to delete');
+    }
+    
+    // STEP 3: Reset ALL connection state variables
+    console.log('   [3/4] Resetting connection state...');
     sock = null;
+    connectionState = {
+      status: 'disconnected',
+      phone: null,
+      syncProgress: 0,
+      lastActivity: null,
+      authMethod: 'pairing',
+      pairingCode: null,
+      qrCode: null,
+      error: null,
+    };
+    authMethod = 'pairing';
+    pairingCode = null;
+    qrCodeData = null;
+    console.log('      ✅ State reset complete');
+    
+    // STEP 4: Preserve recipients (don't delete!)
+    console.log('   [4/4] Preserving recipients...');
+    console.log(`      ✅ ${recipients.length} recipients preserved`);
+    // recipients = []; // NEVER DO THIS!
+    
+    console.log('\n✅ Session deleted successfully!\n');
+    console.log('   📋 Summary:');
+    console.log('      • Socket closed and cleaned');
+    console.log('      • Auth files removed');
+    console.log('      • State reset to fresh');
+    console.log(`      • ${recipients.length} recipients preserved`);
+    console.log('\n   🆕 Ready for new connection with different number\n');
+    
+    return { success: true };
+  } catch (err) {
+    console.error('\n❌ Error during session deletion:', err);
+    console.log('   Forcing cleanup...\n');
+    
+    // Force cleanup even on error
+    sock = null;
+    connectionState.status = 'disconnected';
+    pairingCode = null;
+    qrCodeData = null;
+    
+    return { success: false, error: err.message };
   }
-  
-  const authDir = path.join(__dirname, 'auth_info');
-  if (fs.existsSync(authDir)) {
-    fs.rmSync(authDir, { recursive: true, force: true });
-    console.log('🗑️ Session deleted');
-  }
-  
-  sock = null;
-  connectionState = {
-    status: 'disconnected',
-    phone: null,
-    syncProgress: 0,
-    lastActivity: null,
-    authMethod: 'pairing',
-    pairingCode: null,
-    qrCode: null,
-    error: null,
-  };
-  authMethod = 'pairing';
-  pairingCode = null;
-  qrCodeData = null;
-  recipients = [];
+  console.log('   Recipients list preserved\n');
 }
 
 // ==================== API ROUTES ====================
@@ -948,20 +1171,74 @@ app.get('/api/whatsapp/status', (req, res) => {
 // Start WhatsApp connection
 app.post('/api/whatsapp/start', async (req, res) => {
   try {
-    console.log('📞 API /start called with body:', req.body);
+    console.log('\n' + '='.repeat(70));
+    console.log('📞 API /start called');
+    console.log('='.repeat(70));
+    console.log('Request body:', JSON.stringify(req.body, null, 2));
+    
     const { phoneNumber, method = 'pairing' } = req.body;
 
-    // Validate based on method
-    if (method === 'pairing' && !phoneNumber) {
-      return res.status(400).json({ error: 'Phone number required for pairing code method' });
+    // Validation
+    if (method === 'pairing') {
+      if (!phoneNumber) {
+        console.log('❌ Validation failed: Phone number required for pairing method');
+        return res.status(400).json({ 
+          success: false,
+          error: 'Phone number required for pairing code method' 
+        });
+      }
+      
+      // Validate phone format (should start with country code, e.g., 628xxx)
+      const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
+      if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+        console.log('❌ Validation failed: Invalid phone number length');
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid phone number format. Use format: 628xxxxxxxxx (10-15 digits)'
+        });
+      }
+      
+      console.log(`✅ Validation passed: ${cleanPhone}`);
     }
 
+    // Check if already connected
+    if (sock && connectionState.status === 'connected') {
+      console.log('⚠️  Already connected to WhatsApp');
+      return res.json({
+        success: true,
+        message: 'Already connected',
+        status: connectionState.status,
+        phone: connectionState.phone
+      });
+    }
+
+    // Check if connection in progress
+    if (connectionState.status === 'connecting') {
+      console.log('⚠️  Connection already in progress');
+      return res.json({
+        success: false,
+        error: 'Connection already in progress. Please wait.'
+      });
+    }
+
+    console.log(`🚀 Starting connection with method: ${method}`);
     const result = await connectToWhatsApp(phoneNumber, method);
-    console.log('✅ connectToWhatsApp result:', result);
+    
+    console.log('✅ Connection result:', result.success ? 'SUCCESS' : 'FAILED');
+    if (!result.success) {
+      console.log('   Error:', result.error);
+    }
+    console.log('='.repeat(70) + '\n');
+    
     res.json(result);
   } catch (err) {
     console.error('❌ Error in /start endpoint:', err);
-    res.status(500).json({ error: err.message, stack: err.stack });
+    console.log('='.repeat(70) + '\n');
+    res.status(500).json({ 
+      success: false,
+      error: err.message,
+      details: process.env.NODE_ENV === 'development' ? err.stack : undefined
+    });
   }
 });
 
@@ -987,14 +1264,62 @@ app.post('/api/whatsapp/connect', async (req, res) => {
 
 // Stop WhatsApp connection
 app.post('/api/whatsapp/stop', async (req, res) => {
-  const result = await disconnectWhatsApp();
-  res.json(result);
+  try {
+    console.log('\n📴 API /stop called - Disconnecting WhatsApp...');
+    
+    // Check if there's a connection to stop
+    if (!sock && connectionState.status === 'disconnected') {
+      console.log('ℹ️  Already disconnected');
+      return res.json({ 
+        success: true, 
+        message: 'Already disconnected' 
+      });
+    }
+    
+    const result = await disconnectWhatsApp();
+    console.log('✅ Disconnect result:', result.success ? 'SUCCESS' : 'FAILED');
+    res.json(result);
+  } catch (err) {
+    console.error('❌ Error in /stop endpoint:', err);
+    res.status(500).json({ 
+      success: false, 
+      error: err.message 
+    });
+  }
 });
 
 // Delete session
 app.post('/api/whatsapp/delete-session', async (req, res) => {
-  await deleteSession();
-  res.json({ success: true, message: 'Session deleted successfully' });
+  try {
+    console.log('\n🗑️  API /delete-session called');
+    
+    // First disconnect if connected
+    if (sock || connectionState.status === 'connected') {
+      console.log('   Disconnecting active connection first...');
+      await disconnectWhatsApp();
+    }
+    
+    // Then delete session
+    const result = await deleteSession();
+    
+    if (result.success) {
+      console.log('✅ Session deletion: SUCCESS');
+      res.json({ 
+        success: true, 
+        message: 'Session deleted successfully',
+        recipientsPreserved: recipients.length
+      });
+    } else {
+      console.log('❌ Session deletion: FAILED');
+      res.status(500).json(result);
+    }
+  } catch (err) {
+    console.error('❌ Error in /delete-session endpoint:', err);
+    res.status(500).json({ 
+      success: false, 
+      error: err.message 
+    });
+  }
 });
 
 // Get recipients
@@ -1260,27 +1585,104 @@ app.post('/api/whatsapp/send-sensor-status', async (req, res) => {
 
 const PORT = process.env.WA_PORT || 3001;
 
-app.listen(PORT, () => {
-  console.log(`\n${'='.repeat(60)}`);
-  console.log(`🚀 WhatsApp Baileys Server`);
-  console.log(`📡 Running on http://localhost:${PORT}`);
-  console.log(`${'='.repeat(60)}\n`);
+// Health check endpoint (before server start)
+app.get('/health', (req, res) => {
+  const hasSession = fs.existsSync(path.join(__dirname, 'auth_info'));
+  const uptime = process.uptime();
   
-  // Load saved recipients
+  res.json({
+    status: 'ok',
+    service: 'whatsapp-baileys-server',
+    port: PORT,
+    uptime: Math.floor(uptime),
+    connection: {
+      status: connectionState.status,
+      hasSession,
+      connected: connectionState.status === 'connected',
+      phone: connectionState.phone,
+    },
+    recipients: recipients.length,
+    memory: {
+      used: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+      total: Math.round(process.memoryUsage().heapTotal / 1024 / 1024),
+      unit: 'MB'
+    },
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Root endpoint
+app.get('/', (req, res) => {
+  res.json({
+    name: 'WhatsApp Baileys Server',
+    version: '2.0.0',
+    description: 'Fire Detection System - WhatsApp Integration',
+    endpoints: {
+      health: '/health',
+      status: '/api/whatsapp/status',
+      start: 'POST /api/whatsapp/start',
+      stop: 'POST /api/whatsapp/stop',
+      deleteSession: 'POST /api/whatsapp/delete-session',
+      recipients: '/api/whatsapp/recipients',
+    }
+  });
+});
+
+app.listen(PORT, async () => {
+  console.log(`\n${'='.repeat(70)}`);
+  console.log(`🚀 WhatsApp Baileys Server - STARTED`);
+  console.log(`${'='.repeat(70)}`);
+  console.log(`📡 Server URL: http://localhost:${PORT}`);
+  console.log(`💚 Health Check: http://localhost:${PORT}/health`);
+  console.log(`📊 API Status: http://localhost:${PORT}/api/whatsapp/status`);
+  console.log(`${'='.repeat(70)}\n`);
+  
+  // Load saved data
+  console.log('📋 Loading saved data...');
   loadRecipients();
-  
-  // Load emergency call numbers
   loadEmergencyCallNumbers();
+  console.log(`   ✅ ${recipients.length} recipients loaded`);
+  console.log(`   ✅ ${emergencyCallNumbers.length} emergency numbers loaded\n`);
   
   // Initialize MQTT
+  console.log('🔌 Initializing MQTT connection...');
   initMQTT();
   
-  console.log('💡 To connect WhatsApp:');
-  console.log('   1. Open dashboard at http://localhost:5173');
-  console.log('   2. Go to WhatsApp Settings');
-  console.log('   3. Enter your phone number');
-  console.log('   4. Click "Generate Pairing Code"');
-  console.log('   5. Enter the code in WhatsApp app\n');
+  // Check for existing session and auto-reconnect
+  const hasSession = fs.existsSync(path.join(__dirname, 'auth_info'));
+  if (hasSession) {
+    console.log('\n' + '='.repeat(70));
+    console.log('🔍 EXISTING SESSION DETECTED');
+    console.log('='.repeat(70));
+    console.log('📁 Session file: auth_info/ exists');
+    console.log('� Auto-reconnecting to WhatsApp...\n');
+    
+    try {
+      // Auto-reconnect with existing session (no phone number needed)
+      const result = await connectToWhatsApp(null, 'pairing');
+      if (result.success) {
+        console.log('✅ Auto-reconnect: SUCCESS');
+      } else {
+        console.log('⚠️  Auto-reconnect: FAILED');
+        console.log('   Error:', result.error);
+        console.log('   You may need to scan QR code or enter pairing code again');
+      }
+    } catch (err) {
+      console.log('⚠️  Auto-reconnect error:', err.message);
+      console.log('   Session may be invalid. Delete session and reconnect.');
+    }
+    console.log('='.repeat(70) + '\n');
+  } else {
+    console.log('\n' + '='.repeat(70));
+    console.log('ℹ️  NO EXISTING SESSION');
+    console.log('='.repeat(70));
+    console.log('📝 To connect WhatsApp:');
+    console.log('   1. Open dashboard: http://localhost:5173');
+    console.log('   2. Go to "WhatsApp Integration" page');
+    console.log('   3. Choose method: QR Code or Pairing Code');
+    console.log('   4. Follow on-screen instructions');
+    console.log('='.repeat(70) + '\n');
+  }
 });
 
 // Graceful shutdown

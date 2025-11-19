@@ -88,9 +88,16 @@ export default function WhatsAppIntegration() {
     try {
       const res = await fetch(`${API_BASE}/status`);
       const data = await res.json();
+      
+      // Auto-clear error after successful status fetch
+      if (data && error) {
+        setError(null);
+      }
+      
       setConnectionState(data);
     } catch (err) {
       console.error('Failed to fetch status:', err);
+      // Don't show error for status check failures (could be server starting up)
     }
   }
 
@@ -128,15 +135,23 @@ export default function WhatsAppIntegration() {
           method: authMethod 
         }),
       });
+      
+      if (!res.ok) {
+        throw new Error(`Server responded with ${res.status}`);
+      }
+      
       const data = await res.json();
       if (data.success) {
-        console.log('✅ Connection started');
+        console.log('✅ Connection started successfully');
+        setError(null);
+        // Force immediate status refresh
+        setTimeout(() => fetchStatus(), 500);
       } else {
         setError(data.error || 'Gagal memulai koneksi');
       }
     } catch (err) {
       console.error('Start error:', err);
-      setError('Gagal menghubungi server WhatsApp');
+      setError('Gagal menghubungi server WhatsApp. Pastikan server berjalan di port 3001.');
     } finally {
       setLoading(false);
     }
@@ -144,25 +159,52 @@ export default function WhatsAppIntegration() {
 
   async function handleStop() {
     setLoading(true);
+    setError(null);
     try {
-      await fetch(`${API_BASE}/stop`, { method: 'POST' });
+      const res = await fetch(`${API_BASE}/stop`, { method: 'POST' });
+      if (res.ok) {
+        console.log('✅ WhatsApp stopped successfully');
+        // Force immediate status refresh
+        setTimeout(() => fetchStatus(), 500);
+      }
     } catch (err) {
       console.error('Stop error:', err);
+      setError('Gagal menghentikan koneksi WhatsApp');
     } finally {
       setLoading(false);
     }
   }
 
   async function handleDeleteSession() {
-    if (!confirm('Hapus sesi WhatsApp? Anda perlu pairing ulang.')) return;
+    if (!confirm('⚠️ Hapus sesi WhatsApp?\n\nAnda akan logout dari WhatsApp Web dan perlu pairing ulang dengan QR Code atau Pairing Code.')) return;
 
     setLoading(true);
+    setError(null);
     try {
-      await fetch(`${API_BASE}/delete-session`, { method: 'POST' });
-      setPhoneNumber('');
-      fetchStatus();
+      const res = await fetch(`${API_BASE}/delete-session`, { method: 'POST' });
+      const data = await res.json();
+      
+      if (data.success) {
+        console.log('✅ Session deleted successfully');
+        setPhoneNumber('');
+        setConnectionState({
+          status: 'disconnected',
+          phone: null,
+          syncProgress: 0,
+          lastActivity: null,
+          authMethod: 'pairing',
+          pairingCode: null,
+          qrCode: null,
+          hasSession: false,
+        });
+        // Force immediate status refresh after deletion
+        setTimeout(() => fetchStatus(), 1000);
+      } else {
+        setError(data.error || 'Gagal menghapus session');
+      }
     } catch (err) {
       console.error('Delete session error:', err);
+      setError('Gagal menghapus session WhatsApp');
     } finally {
       setLoading(false);
     }
